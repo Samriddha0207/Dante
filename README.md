@@ -89,7 +89,7 @@ The Supabase URL, publishable key, and secret key must all belong to the same pr
 - **Change impact:** find linked content that may need review after a source update.
 - **Policy intake:** PDF and DOCX extraction with page or paragraph references; optional consent-based OCR for scanned PDF pages. Extracted rules stay pending until an administrator approves them.
 - **Image review:** opt-in text transcription and advisory logo/contrast checks, including comparison to an approved logo reference.
-- **Page monitor:** on-demand and Vercel-scheduled checks of server-delivered public page text (15-minute, hourly, or daily intervals). A reviewer approves the baseline and resolves every detected change; JavaScript-rendered pages may not be captured.
+- **Page monitor:** on-demand checks plus a daily Vercel Hobby scheduled check of server-delivered public page text. Higher-frequency hosted checks require a Vercel plan that supports more frequent cron jobs. A reviewer approves the baseline and resolves every detected change; JavaScript-rendered pages may not be captured.
 - **Team review:** workspace roles, reviewer assignment, and an in-app assigned-first review queue. Dante does not send email or push notifications.
 - **Accuracy evaluation:** a small curated baseline plus reviewer-labeled workspace examples; reports review precision, recall, false alarms, and missed review flags. Metrics are prototype-scale and do not claim production accuracy or automatically retrain the checker.
 - **Workspace operations:** Supabase Auth, PostgreSQL, private Storage, workspace roles, invitations, audit history, JSON/CSV export, and Recharts activity analytics.

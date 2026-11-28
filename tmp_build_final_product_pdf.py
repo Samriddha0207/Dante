@@ -311,7 +311,7 @@ features = [
     ('PDF and DOCX policy intake', 'Extract likely rules with page or paragraph references. Administrators approve candidates before they become active.'),
     ('Scanned PDF OCR', 'When a page has little selectable text, the uploader can opt in to Gemini OCR. Candidates remain unapproved and carry a verification warning.'),
     ('Campaign image review', 'With explicit consent, Gemini transcribes visible copy and gives advisory logo and contrast findings; an approved logo image can be compared.'),
-    ('Public page monitor', 'Schedule checks of public server-readable pages every 15 minutes, hourly, or daily. Initial snapshots and changes require reviewer decisions.'),
+    ('Public page monitor', 'Run on-demand checks and a daily Vercel Hobby scheduled check for public server-readable pages. Initial snapshots and changes require reviewer decisions. Higher-frequency hosted checks require a plan that supports more frequent cron jobs.'),
     ('Analytics and quality evaluation', 'Recharts show workspace activity. A confusion matrix combines curated cases with reviewer-labeled examples to report precision, recall, false alarms, and missed review flags.'),
     ('Workspace access and audit', 'Supabase Auth, roles, email-bound invitations, reviewer assignment with an assigned-first queue, private files, and CSV/JSON audit export.'),
     ('Publishing gate', 'A reviewer authorizes current content before Dante sends it to a configured generic HTTPS webhook.'),
@@ -345,7 +345,7 @@ status_rows = [
 story += [clean_table(status_rows, [38 * mm, 27 * mm, 105 * mm], padd=3)]
 story += [Spacer(1, 3 * mm), P('Round 3 work delivered', 'Subsection')]
 improvements = [
-    [P('Scheduled sources', 'CellBold'), P('Configured intervals, guarded Vercel cron, page-change evidence, and human approval gates.', 'Cell')],
+    [P('Scheduled sources', 'CellBold'), P('Daily guarded Vercel Hobby cron, page-change evidence, manual checks, and human approval gates.', 'Cell')],
     [P('Team workflow', 'CellBold'), P('Reviewer assignments, assigned-first queue, role checks, audit entries, and duplicate-action protection.', 'Cell')],
     [P('Measured quality', 'CellBold'), P('Reviewer labels now feed a confusion matrix and transparent precision/recall and error counts.', 'Cell')],
     [P('Guidance and coverage', 'CellBold'), P('Traceable PDF/DOCX/OCR intake, language-aware rule review, and consented image/logo checks.', 'Cell')],
@@ -366,7 +366,7 @@ stack = [
     [P('Data and identity', 'Cell'), P('Supabase Auth and PostgreSQL', 'Cell'), P('Workspace membership, sources, content, audit history, and saved state.', 'Cell')],
     [P('Files', 'Cell'), P('Supabase private Storage', 'Cell'), P('Original policy and logo files; admin-only short-lived document links.', 'Cell')],
     [P('AI', 'Cell'), P('Gemini GenerateContent REST API', 'Cell'), P('Opt-in structured OCR / semantic assistance; exact quotes are checked by the server.', 'Cell')],
-    [P('Charts and deployment', 'Cell'), P('Recharts; Vercel Cron', 'Cell'), P('Workspace activity charts, evaluation measures, and scheduled page checks. Hosted cron and deployment still require production smoke testing.', 'Cell')],
+    [P('Charts and deployment', 'Cell'), P('Recharts; Vercel Cron', 'Cell'), P('Workspace activity charts, evaluation measures, and daily scheduled page checks. Hosted cron and deployment still require production smoke testing.', 'Cell')],
 ]
 story += [clean_table(stack, [34 * mm, 61 * mm, 75 * mm], padd=4)]
 story += [Spacer(1, 3 * mm), P('Privacy boundary: Supabase and Gemini credentials remain server-side. The browser sends the user session to Dante; files are only forwarded to Gemini when the relevant consent is given.', 'BodySmall')]
