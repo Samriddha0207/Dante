@@ -90,9 +90,10 @@ The Supabase URL, publishable key, and secret key must all belong to the same pr
 - **Policy intake:** PDF and DOCX extraction with page or paragraph references; optional consent-based OCR for scanned PDF pages. Extracted rules stay pending until an administrator approves them.
 - **Image review:** opt-in text transcription and advisory logo/contrast checks, including comparison to an approved logo reference.
 - **Page monitor:** on-demand checks plus a daily Vercel Hobby scheduled check of server-delivered public page text. Higher-frequency hosted checks require a Vercel plan that supports more frequent cron jobs. A reviewer approves the baseline and resolves every detected change; JavaScript-rendered pages may not be captured.
+- **Shared workspace safety:** optimistic saves detect concurrent edits and return a recoverable conflict instead of overwriting newer shared state. The published judge account gets a separate seeded workspace for each authenticated session.
 - **Team review:** workspace roles, reviewer assignment, and an in-app assigned-first review queue. Dante does not send email or push notifications.
 - **Accuracy evaluation:** a small curated baseline plus reviewer-labeled workspace examples; reports review precision, recall, false alarms, and missed review flags. Metrics are prototype-scale and do not claim production accuracy or automatically retrain the checker.
-- **Workspace operations:** Supabase Auth, PostgreSQL, private Storage, workspace roles, invitations, audit history, JSON/CSV export, and Recharts activity analytics.
+- **Workspace operations:** Supabase Auth, PostgreSQL, private Storage, workspace roles, invitations, audit history, JSON/CSV export, and Recharts activity analytics. Scheduled checks page through workspace rows rather than stopping at the first 100.
 - **Publishing gate:** reviewer-approved dispatch to a configured HTTPS webhook; this is a generic webhook contract, not a native connector for a particular CMS.
 
 ## Architecture

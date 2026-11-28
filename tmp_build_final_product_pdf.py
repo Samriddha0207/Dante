@@ -349,7 +349,7 @@ improvements = [
     [P('Team workflow', 'CellBold'), P('Reviewer assignments, assigned-first queue, role checks, audit entries, and duplicate-action protection.', 'Cell')],
     [P('Measured quality', 'CellBold'), P('Reviewer labels now feed a confusion matrix and transparent precision/recall and error counts.', 'Cell')],
     [P('Guidance and coverage', 'CellBold'), P('Traceable PDF/DOCX/OCR intake, language-aware rule review, and consented image/logo checks.', 'Cell')],
-    [P('Reliability fixes', 'CellBold'), P('Persistent-workspace reset is blocked; reviewer-only source monitoring and schedule endpoint guards are enforced.', 'Cell')],
+    [P('Reliability fixes', 'CellBold'), P('Shared saves detect concurrent edits; judge logins receive isolated seeded workspaces; reset and scheduled monitor routes are guarded.', 'Cell')],
 ]
 story += [clean_table([[P('IMPROVEMENT', 'CellBold'), P('DELIVERED', 'CellBold')]] + improvements, [43 * mm, 127 * mm], padd=3)]
 story += [Spacer(1, 3 * mm)]
@@ -377,24 +377,24 @@ story += [PageBreak()]
 story += section('Testing and reliability', BLUE)
 test_rows = [
     [P('CHECK', 'CellBold'), P('RESULT', 'CellBold'), P('SCOPE', 'CellBold')],
-    [P('Automated feature tests', 'Cell'), P('8 passed, 0 failed', 'CellBold'), P('Evidence and OCR gates; private originals; multilingual quote validation; reset protection; idempotent reviewer assignment; evaluation labels and metrics; monitor role and scheduled-job guards.', 'Cell')],
+    [P('Automated feature tests', 'Cell'), P('14 passed, 0 failed', 'CellBold'), P('Evidence and OCR gates; private originals; multilingual quote validation; reset protection; idempotent reviewer assignment; evaluation labels and metrics; monitor cadence and guards; judge workspace isolation; concurrent-write conflict handling.', 'Cell')],
     [P('Production build', 'Cell'), P('Passed', 'CellBold'), P('Next.js compile, TypeScript phase, static route generation, and API route generation completed locally.', 'Cell')],
 ]
 story += [clean_table(test_rows, [37 * mm, 31 * mm, 102 * mm], padd=5)]
 story += [Spacer(1, 4 * mm), P('How to reproduce', 'Subsection')]
-story += [P('<font name="Courier">node --test tests/round3-features.test.mjs</font><br/><font name="Courier">npm run build</font>', 'BodyX')]
+story += [P('<font name="Courier">node --test tests/*.test.mjs</font><br/><font name="Courier">npm run build</font>', 'BodyX')]
 story += [P('Test limits', 'Subsection')]
 limits = [
     'Gemini is mocked in the automated tests. They verify request gating, parsing, evidence validation, and state transitions, but do not measure live-model accuracy.',
     'The OCR test uses a synthetic PDF with no text layer and a mocked transcript. A photographed/scanned guideline has not been evaluated against live Gemini OCR.',
     'The accuracy lab ships with a small curated numeric baseline. Workspace labels are supported, but no real pilot labels have been entered; these metrics are not a claim of real-world accuracy.',
-    'Automated tests cover role gates and safe empty cron runs, not a full Vercel cron cycle, external website changes, native CMS integration, load, or production smoke testing.',
-    'The monitor reads server-delivered HTML; JavaScript-rendered pages may be missed. Scheduled runs require CRON_SECRET and a configured Supabase service key in the hosted environment.',
+    'Automated tests cover role gates, concurrent-write conflicts, and safe empty cron runs, not a full Vercel cron cycle, external website changes, native CMS integration, or large-scale load.',
+    'The monitor reads server-delivered HTML; JavaScript-rendered pages may be missed. Hosted scheduled checks require CRON_SECRET and a configured Supabase service key.',
 ]
 for item in limits:
     story.append(P('- ' + plain(item), 'BodyX'))
 story += [Spacer(1, 3 * mm), P('Current safeguards', 'Subsection')]
-story += [P('Human approval is required for extracted rules and publishing. Stale source versions block publishing approval. Workspace routes check authentication and role; original policy files stay private; OCR and image analysis are opt-in.', 'BodyX')]
+story += [P('Human approval is required for extracted rules and publishing. Stale source versions block publishing approval. Workspace routes check authentication and role; concurrent edits are rejected for refresh rather than silently replacing saved work; judge demo workspaces are isolated by login session; original policy files stay private; OCR and image analysis are opt-in.', 'BodyX')]
 story += [PageBreak()]
 
 # Page 6 - Roadmap and team

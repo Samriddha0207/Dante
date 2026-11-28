@@ -45,6 +45,7 @@ function AuthForm() {
       <strong>Judge demo login</strong>
       <span>Email: <code>textemaildante@gmail.com</code></span>
       <span>Password: <code>abcd1234</code></span>
+      <small>Each sign-in gets its own demo workspace, so edits stay separate between judges.</small>
     </aside>}
     <p style={{marginTop:18,marginBottom:0}}>{mode==='signin'?'New to Dante?':'Already have an account?'} <button className="dante-auth-toggle" onClick={()=>{setMode(mode==='signin'?'signup':'signin');setMessage('');}}>{mode==='signin'?'Create an account':'Sign in'}</button></p>
   </section></main>;

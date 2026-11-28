@@ -33,6 +33,7 @@ button, input { font: inherit; }
 .dante-demo-credentials { display:grid; gap:5px; margin-top:16px; padding:11px 13px; border:1px solid #dce8df; border-radius:10px; background:#f5faf6; color:#34453a; font-size:12px; line-height:1.45; }
 .dante-demo-credentials strong { color:#25382c; font-size:12px; }
 .dante-demo-credentials code { color:#1f2e24; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; }
+.dante-demo-credentials small { color:#64736a; font-size:11px; line-height:1.4; }
 .dante-auth-toggle { border:0; padding:0; background:none; color:#355f46; cursor:pointer; font-size:13px; font-weight:650; }
 .dante-message { margin-top:12px; color:#7a3333; font-size:12px; line-height:1.5; }
 .dante-message.ok { color:#2f6444; }

@@ -140,6 +140,11 @@ function normalizeLanguageTag(value, fallback = 'en') {
   return raw.split('-').map((part, index) => index === 0 ? part.toLowerCase() : part.length === 4 ? `${part[0].toUpperCase()}${part.slice(1).toLowerCase()}` : /^[A-Za-z]{2}$/.test(part) ? part.toUpperCase() : part).join('-');
 }
 
+export function effectiveMonitorSchedule(value, onVercel = process.env.VERCEL === '1') {
+  if (onVercel) return 1440;
+  return [15, 60, 1440].includes(Number(value)) ? Number(value) : 1440;
+}
+
 async function transcribeScannedPdf(bytes, pageNumbers) {
   const model = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
   const schema = {
@@ -574,7 +579,7 @@ export async function handleRequest(req, res, adapter = null) {
       state.monitors ||= [];
       state.documents ||= []; state.imageReviews ||= []; state.integrations ||= { publishing: null }; state.evaluationCases ||= [];
       if (requestStore.getStore()?.role) {
-        state.workspaceAccess = { workspaceId: requestStore.getStore().workspaceId, role: requestStore.getStore().role, actor: requestStore.getStore().actor };
+        state.workspaceAccess = { workspaceId: requestStore.getStore().workspaceId, role: requestStore.getStore().role, actor: requestStore.getStore().actor, demoAccount: Boolean(requestStore.getStore().demoAccount) };
         state.workspaceMembers = requestStore.getStore().members || [];
         state.workspaceChoices = requestStore.getStore().workspaceChoices || [];
         state.currentUser = { id: requestStore.getStore().userId, email: requestStore.getStore().userEmail };
@@ -582,6 +587,7 @@ export async function handleRequest(req, res, adapter = null) {
       if (req.method === 'GET' && url.pathname === '/api/state') return json(res, 200, state);
 
       if (req.method === 'POST' && url.pathname === '/api/workspace/invite') {
+        if (requestStore.getStore()?.demoAccount) return json(res, 403, { error: 'Judge demo workspaces cannot invite users.' });
         if (requireRole(res, ['admin'])) return;
         const body = await readBody(req); const email = String(body.email || '').trim().toLowerCase(); const role = String(body.role || 'creator');
         if (!/^\S+@\S+\.\S+$/.test(email) || !['reviewer','creator'].includes(role)) return json(res,400,{error:'Enter a valid email and choose reviewer or creator.'});
@@ -703,7 +709,7 @@ export async function handleRequest(req, res, adapter = null) {
           state.documents ||= []; state.documents.unshift(doc);
           state.audit.push(makeAudit('document_ingested', `Extracted ${candidates.length} candidate rule(s) from ${name}; administrator approval is required.`, { documentId: docId }));
           await save(state); return json(res, 201, state);
-        } catch (error) { return json(res, 422, { error: error.message || 'Could not extract text from this document.' }); }
+        } catch (error) { return json(res, error.statusCode || 422, { error: error.message || 'Could not extract text from this document.' }); }
       }
 
       if (req.method === 'POST' && url.pathname === '/api/documents/open-original') {
@@ -757,7 +763,7 @@ export async function handleRequest(req, res, adapter = null) {
           const review = JSON.parse(raw); const id = `image-${Date.now()}`;
           const item = { id, name: String(body.name || 'Campaign image').slice(0,140), reviewedAt:new Date().toISOString(), reviewedBy:requestStore.getStore()?.actor || actor, mimeType, logoSourceId:reference?.id || null, result:review, method:'gemini-visual-advisory', aiConsent:true };
           state.imageReviews ||= []; state.imageReviews.unshift(item); state.audit.push(makeAudit('image_reviewed', `Gemini visually reviewed ${item.name}; findings are advisory and require human verification.`, { imageReviewId:id })); await save(state); return json(res,200,state);
-        } catch (error) { return json(res,502,{error:error.message || 'Image review failed.'}); }
+        } catch (error) { return json(res,error.statusCode || 502,{error:error.message || 'Image review failed.'}); }
       }
 
       if (req.method === 'POST' && url.pathname === '/api/monitors/create') {
@@ -766,7 +772,8 @@ export async function handleRequest(req, res, adapter = null) {
         const title = String(body.title || '').trim().slice(0, 100);
         const source = state.sources.find(item => item.id === String(body.sourceId || '') && item.status === 'approved');
         if (!title || !source) return json(res, 400, { error: 'Add a title and choose an approved source to monitor.' });
-        const scheduleMinutes = [15, 60, 1440].includes(Number(body.scheduleMinutes)) ? Number(body.scheduleMinutes) : 1440;
+        // Vercel Hobby runs this scheduled job once per day.
+        const scheduleMinutes = effectiveMonitorSchedule(body.scheduleMinutes);
         if (state.monitors.length >= 10) return json(res, 409, { error: 'This prototype supports up to 10 monitored webpages per workspace.' });
         try {
           const page = await fetchPublicPage(String(body.url || ''));
@@ -775,7 +782,7 @@ export async function handleRequest(req, res, adapter = null) {
           state.audit.push(makeAudit('monitor_created', `Captured an initial webpage snapshot for reviewer approval: ${title}, linked to ${source.title}.`, { monitorId: monitor.id, sourceId: source.id }));
           await save(state);
           return json(res, 201, state);
-        } catch (error) { return json(res, 422, { error: error.message || 'Could not read this webpage.' }); }
+        } catch (error) { return json(res, error.statusCode || 422, { error: error.message || 'Could not read this webpage.' }); }
       }
 
       if (req.method === 'POST' && url.pathname === '/api/monitors/check') {
@@ -801,15 +808,15 @@ export async function handleRequest(req, res, adapter = null) {
           monitor.checks = monitor.checks.slice(0, 12);
           await save(state);
           return json(res, 200, state);
-        } catch (error) { return json(res, 422, { error: error.message || 'Could not check this webpage.' }); }
+        } catch (error) { return json(res, error.statusCode || 422, { error: error.message || 'Could not check this webpage.' }); }
       }
 
       if (req.method === 'POST' && url.pathname === '/api/monitors/check-due') {
         if (!requestStore.getStore()?.cron) return json(res, 403, { error: 'This endpoint is reserved for the verified scheduled monitor job.' });
         const now = Date.now();
-        const due = state.monitors.filter(row => !row.pending && row.approvedHash && Date.parse(row.nextCheckAt || 0) <= now).slice(0, 5);
+        const due = state.monitors.filter(row => !row.pending && row.approvedHash && Date.parse(row.nextCheckAt || 0) <= now).slice(0, 10);
         const results = [];
-        for (const monitor of due) {
+        await Promise.all(due.map(async monitor => {
           try {
             const page = await fetchPublicPage(monitor.url);
             monitor.lastCheckedAt = page.checkedAt;
@@ -834,7 +841,7 @@ export async function handleRequest(req, res, adapter = null) {
             monitor.checks = monitor.checks.slice(0, 12);
             results.push({ id: monitor.id, result: 'error' });
           }
-        }
+        }));
         if (due.length) await save(state);
         return json(res, 200, { checked: due.length, results });
       }
@@ -1113,8 +1120,8 @@ export async function handleRequest(req, res, adapter = null) {
     }
     res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-store' }); res.end(content);
   } catch (error) {
-    console.error(error);
-    json(res, 500, { error: 'Something went wrong. Please retry.' });
+    if (error.statusCode !== 409) console.error(error);
+    json(res, error.statusCode || 500, { error: error.statusCode === 409 ? error.message : 'Something went wrong. Please retry.' });
   }
   });
 }

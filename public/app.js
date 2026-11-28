@@ -55,6 +55,12 @@ async function api(url, body) {
     method: 'POST', headers, body: JSON.stringify(body)
   } : { cache: 'no-store', headers });
   const result = await response.json();
+  if (response.status === 409 && result.error?.startsWith('Another workspace update was saved first.')) {
+    try {
+      const refreshed = await fetch('/api/state', { cache: 'no-store', headers });
+      if (refreshed.ok) { appState = await refreshed.json(); render(); if (window.parent !== window) window.parent.postMessage({ type: 'dante-workspace-updated' }, window.location.origin); }
+    } catch { /* Keep the conflict message actionable even if refresh fails. */ }
+  }
   if (!response.ok) throw new Error(result.error || 'Request failed.');
   if (body && window.parent !== window) window.parent.postMessage({ type: 'dante-workspace-updated' }, window.location.origin);
   return result;
@@ -290,7 +296,7 @@ function renderPageMonitors() {
     }
     const status = pending?.action === 'flag-linked' ? `<span class="status-pill status-review">${openReviews} review${openReviews === 1 ? '' : 's'} pending</span>` : pending?.initial ? '<span class="status-pill status-review">Baseline needs approval</span>' : pending ? '<span class="status-pill status-review">Change needs review</span>' : '<span class="status-pill status-current"><span></span>Up to date</span>';
     const checkLabel = pending?.action === 'flag-linked' ? 'Reviews pending' : pending ? 'Resolve first' : 'Check now';
-    const intervalLabel = monitor.scheduleMinutes === 15 ? 'every 15 minutes' : monitor.scheduleMinutes === 60 ? 'hourly' : 'daily';
+    const intervalLabel = 'daily scheduled';
     return `<article class="monitor-card" data-monitor-card="${escapeHtml(monitor.id)}"><div class="monitor-card-head"><div><h4>${escapeHtml(monitor.title)}</h4><a href="${escapeHtml(monitor.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(monitor.url)}</a><small>Linked source: ${escapeHtml(monitor.sourceTitle)} · ${intervalLabel} · next check ${fmtDate(monitor.nextCheckAt)}</small></div><div class="monitor-card-controls">${status}${canMonitor ? `<button class="small-action" data-monitor-check="${escapeHtml(monitor.id)}" ${pending ? 'disabled' : ''}>${checkLabel}</button>` : ''}</div></div>${evidence}</article>`;
   }).join('');
 }
@@ -365,7 +371,7 @@ function renderDocumentsAndImages() {
   $('#source-update-form')?.classList.toggle('hidden',!['admin','reviewer'].includes(role));$('#publishing-config-form')?.classList.toggle('hidden',role!=='admin');
   const workspaceSelect=$('#workspace-selector');if(workspaceSelect){const choices=appState.workspaceChoices||[];const active=appState.workspaceAccess?.workspaceId||sessionStorage.getItem('dante-workspace-id')||'';workspaceSelect.innerHTML=choices.length?choices.map(row=>`<option value="${escapeHtml(row.workspace_id)}">${escapeHtml(row.workspaces?.name||'Dante workspace')}</option>`).join(''):'<option value="">Dante workspace</option>';if(active&&choices.some(row=>row.workspace_id===active))workspaceSelect.value=active;}
   const memberList=$('#workspace-member-list'); if(memberList) memberList.innerHTML=(appState.workspaceMembers||[]).map(member=>`<article class="feature-record member-row"><div><b>${escapeHtml(member.email||member.user_id)}</b><small>${escapeHtml(member.role)}</small></div>${role==='admin'?`<select data-member-role="${escapeHtml(member.user_id)}"><option value="admin" ${member.role==='admin'?'selected':''}>Admin</option><option value="reviewer" ${member.role==='reviewer'?'selected':''}>Reviewer</option><option value="creator" ${member.role==='creator'?'selected':''}>Creator</option></select>`:''}</article>`).join('')||'<div class="empty-panel">Workspace roles appear after Supabase migration setup.</div>';
-  $('#workspace-invite-form')?.classList.toggle('hidden',role!=='admin'); $('#logo-upload-form')?.classList.toggle('hidden',role!=='admin');
+  $('#workspace-invite-form')?.classList.toggle('hidden',role!=='admin'||Boolean(appState.workspaceAccess?.demoAccount)); $('#logo-upload-form')?.classList.toggle('hidden',role!=='admin');
   const publishing=$('#publishing-content-list'); if(publishing) publishing.innerHTML=`<p class="integration-status">${appState.integrations?.publishing?.url?`Webhook configured · ${escapeHtml(new URL(appState.integrations.publishing.url).hostname)} · reviewer gate active`:'No publishing webhook configured.'}</p>`+(appState.content||[]).filter(row=>row.status==='current').slice(0,12).map(item=>`<article class="feature-record publish-row"><div><b>${escapeHtml(item.title)}</b><small>${escapeHtml(item.channel)} · ${escapeHtml(item.campaign||'Unassigned')} · ${item.publishApproval?'Reviewer approved':'Awaiting human approval'}</small></div>${item.publishDispatch?.status==='sent'?'<span class="status-pill status-approved">Sent</span>':!['admin','reviewer'].includes(role)?'<span class="status-pill status-neutral">Reviewer only</span>':item.publishApproval?`<button class="small-action primary" data-publish-send="${escapeHtml(item.id)}">Send to publisher</button>`:`<label>Reviewer note<textarea data-publish-note="${escapeHtml(item.id)}" rows="2" placeholder="Why is this ready to publish? (8+ characters)"></textarea></label><button class="small-action primary" data-publish-approve="${escapeHtml(item.id)}">Authorize publishing</button>`}</article>`).join('');
 }
 
