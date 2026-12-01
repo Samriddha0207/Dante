@@ -145,6 +145,51 @@ export function effectiveMonitorSchedule(value, onVercel = process.env.VERCEL ==
   return [15, 60, 1440].includes(Number(value)) ? Number(value) : 1440;
 }
 
+export function geminiAccessMessage(httpStatus, providerStatus = '') {
+  const status = Number(httpStatus);
+  const provider = String(providerStatus || '').toUpperCase();
+  if (status === 401 || provider === 'UNAUTHENTICATED') return 'Google rejected the Gemini API key. Replace GEMINI_API_KEY with a valid key for this project.';
+  if (status === 403 || provider === 'PERMISSION_DENIED') return 'Google denied this project access to Gemini. Check the key’s Generative Language API restriction, project availability, and model access in Google AI Studio.';
+  if (status === 429 || provider === 'RESOURCE_EXHAUSTED') return 'The Gemini project has reached a request or quota limit. Check its current limits in Google AI Studio.';
+  if (status >= 500) return 'Google Gemini is temporarily unavailable. Try again later.';
+  return `Gemini rejected the ${status || 'unknown'} request. Check the model and request configuration.`;
+}
+
+export async function readGeminiJson(response, operation = 'request') {
+  let payload = null;
+  try { payload = await response.json(); } catch {}
+  if (!response.ok) {
+    const error = new Error(geminiAccessMessage(response.status, payload?.error?.status));
+    error.statusCode = 502;
+    error.providerStatus = payload?.error?.status || null;
+    error.providerCode = Number(payload?.error?.code) || response.status;
+    throw error;
+  }
+  if (!payload || typeof payload !== 'object') throw new Error(`Gemini ${operation} returned an invalid response.`);
+  return payload;
+}
+
+async function runGeminiSelfTest(model, apiKey) {
+  const metadataResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}`, {
+    headers: { 'x-goog-api-key': apiKey },
+    signal: AbortSignal.timeout(10_000)
+  });
+  const metadata = await readGeminiJson(metadataResponse, 'connection check');
+  if (!(metadata.supportedGenerationMethods || []).includes('generateContent')) {
+    return { available: false, message: `The configured model ${model} does not support generateContent.` };
+  }
+  const generationResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+    body: JSON.stringify({ contents: [{ parts: [{ text: 'This is a Dante connection test. Reply with the single word OK.' }] }], generationConfig: { maxOutputTokens: 8 } }),
+    signal: AbortSignal.timeout(15_000)
+  });
+  const result = await readGeminiJson(generationResponse, 'connection check');
+  const output = result.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
+  if (!output) return { available: false, message: 'Gemini accepted the connection test but returned no text. Check the selected model and try again.' };
+  return { available: true, message: `Gemini text generation confirmed for ${model}.` };
+}
+
 async function transcribeScannedPdf(bytes, pageNumbers) {
   const model = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
   const schema = {
@@ -160,11 +205,10 @@ async function transcribeScannedPdf(bytes, pageNumbers) {
   ].join('\n');
   const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
-    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: 'application/pdf', data: bytes.toString('base64') } }] }], generationConfig: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0 } }),
+    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: 'application/pdf', data: bytes.toString('base64') } }] }], generationConfig: { responseMimeType: 'application/json', responseSchema: schema } }),
     signal: AbortSignal.timeout(45000)
   });
-  if (!response.ok) throw new Error(`Gemini OCR request returned ${response.status}.`);
-  const payload = await response.json();
+  const payload = await readGeminiJson(response, 'OCR');
   const raw = payload.candidates?.[0]?.content?.parts?.find(part => part.text)?.text || '{}';
   const parsed = JSON.parse(raw);
   const allowed = new Set(pageNumbers);
@@ -317,8 +361,7 @@ async function analyzeAgainstSource(text, source, aiConsent = false, draftLangua
       body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: 'application/json', responseJsonSchema: schema } }),
       signal: AbortSignal.timeout(20000)
     });
-    if (!response.ok) throw new Error(`Gemini request returned ${response.status}.`);
-    const payload = await response.json();
+    const payload = await readGeminiJson(response, 'rule review');
     const output = payload.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('');
     const result = JSON.parse(output || '{}');
     const contentQuote = String(result.contentQuote || '');
@@ -586,6 +629,18 @@ export async function handleRequest(req, res, adapter = null) {
       }
       if (req.method === 'GET' && url.pathname === '/api/state') return json(res, 200, state);
 
+      if (req.method === 'POST' && url.pathname === '/api/gemini/test') {
+        if (requireRole(res, ['admin'])) return;
+        const model = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
+        if (!process.env.GEMINI_API_KEY) return json(res, 200, { configured: false, available: false, model, message: 'GEMINI_API_KEY is not configured on the server.' });
+        try {
+          const checked = await runGeminiSelfTest(model, process.env.GEMINI_API_KEY);
+          return json(res, 200, { configured: true, model, ...checked });
+        } catch (error) {
+          return json(res, 200, { configured: true, available: false, model, message: error.message || 'Could not reach Google Gemini. Check the deployment network and try again.' });
+        }
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/workspace/invite') {
         if (requestStore.getStore()?.demoAccount) return json(res, 403, { error: 'Judge demo workspaces cannot invite users.' });
         if (requireRole(res, ['admin'])) return;
@@ -757,9 +812,8 @@ export async function handleRequest(req, res, adapter = null) {
         if(reference?.assetData) parts.push({text:'Approved logo reference image:'},{inline_data:{mime_type:reference.assetMime||'image/png',data:reference.assetData}});
         else if(reference?.assetPath){const service=requestStore.getStore()?.service;if(!service)return json(res,503,{error:'The selected logo reference is stored remotely but workspace storage is unavailable.'});const {data:asset,error}=await service.storage.from('dante-sources').download(reference.assetPath);if(error||!asset)return json(res,502,{error:'Could not load the approved logo reference. Try again or choose another reference.'});const assetBytes=Buffer.from(await asset.arrayBuffer());parts.push({text:'Approved logo reference image:'},{inline_data:{mime_type:reference.assetMime||'image/png',data:assetBytes.toString('base64')}});}
         try {
-          const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(process.env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ contents:[{parts}], generationConfig:{responseMimeType:'application/json',responseSchema:schema,temperature:0.1} }), signal:AbortSignal.timeout(30000) });
-          if (!response.ok) throw new Error(`Gemini returned ${response.status}.`);
-          const result = await response.json(); const raw = result.candidates?.[0]?.content?.parts?.find(item => item.text)?.text || '{}';
+          const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(process.env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`, { method:'POST', headers:{'Content-Type':'application/json','x-goog-api-key':process.env.GEMINI_API_KEY}, body:JSON.stringify({ contents:[{parts}], generationConfig:{responseMimeType:'application/json',responseSchema:schema} }), signal:AbortSignal.timeout(30000) });
+          const result = await readGeminiJson(response, 'image review'); const raw = result.candidates?.[0]?.content?.parts?.find(item => item.text)?.text || '{}';
           const review = JSON.parse(raw); const id = `image-${Date.now()}`;
           const item = { id, name: String(body.name || 'Campaign image').slice(0,140), reviewedAt:new Date().toISOString(), reviewedBy:requestStore.getStore()?.actor || actor, mimeType, logoSourceId:reference?.id || null, result:review, method:'gemini-visual-advisory', aiConsent:true };
           state.imageReviews ||= []; state.imageReviews.unshift(item); state.audit.push(makeAudit('image_reviewed', `Gemini visually reviewed ${item.name}; findings are advisory and require human verification.`, { imageReviewId:id })); await save(state); return json(res,200,state);

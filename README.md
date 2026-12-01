@@ -82,6 +82,10 @@ For a new Supabase project:
 
 The Supabase URL, publishable key, and secret key must all belong to the same project. Without the database scripts or server secret, the app shows a workspace setup error after sign-in.
 
+### Verify Gemini access
+
+After setting `GEMINI_API_KEY` and redeploying, sign in as a workspace admin and use **Run Gemini test** in the integration status panel. It checks that the model supports text generation and sends one fixed synthetic sentence to Google; it does not send workspace content or save a result. A configured key alone does not guarantee the Google project has API access. For a 403, check the key's Generative Language API restriction, project availability, and model access in [Google AI Studio](https://aistudio.google.com/) and [Gemini API troubleshooting](https://ai.google.dev/gemini-api/docs/troubleshooting). Keep the key server-side; Dante sends it in the request header, never in a URL.
+
 ## What the product includes
 
 - **Approved source library:** facts, rules, required terms, and logo assets with versions and reviewer approval.

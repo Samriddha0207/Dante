@@ -75,7 +75,10 @@ test('scanned-PDF OCR requires consent, preserves page citations, and stays pend
   let geminiCalls = 0;
   globalThis.fetch = async (_url, options) => {
     geminiCalls += 1;
+    assert.equal(new URL(_url).searchParams.has('key'), false);
+    assert.equal(options.headers['x-goog-api-key'], 'test-only-key');
     const request = JSON.parse(options.body);
+    assert.equal(request.generationConfig.temperature, undefined);
     assert.equal(request.contents[0].parts[1].inline_data.mime_type, 'application/pdf');
     return { ok: true, async json() { return { candidates: [{ content: { parts: [{ text: JSON.stringify({ pages: [{ pageNumber: 1, text: 'El contenido debe ser claro para todas las personas.' }] }) }] } }] }; } };
   };
@@ -103,6 +106,75 @@ test('scanned-PDF OCR requires consent, preserves page citations, and stays pend
   assert.equal(opened.status, 200);
   assert.equal(opened.body.expiresInSeconds, 60);
   assert.match(opened.body.url, /signed-test/);
+});
+
+test('admin Gemini connection test checks model access then performs one synthetic generation', async t => {
+  const oldKey = process.env.GEMINI_API_KEY;
+  const oldModel = process.env.GEMINI_MODEL;
+  const oldFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test-only-key';
+  process.env.GEMINI_MODEL = 'test-model';
+  const requests = [];
+  globalThis.fetch = async (url, options = {}) => {
+    requests.push({ url: String(url), options });
+    if (String(url).endsWith('/models/test-model')) return new Response(JSON.stringify({ supportedGenerationMethods: ['generateContent'] }), { status: 200 });
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.fetch = oldFetch;
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = oldKey;
+    if (oldModel === undefined) delete process.env.GEMINI_MODEL; else process.env.GEMINI_MODEL = oldModel;
+  });
+
+  const result = await apiRequest('/api/gemini/test', { adapter: makeAdapter(), body: { purpose: 'connection-test' } });
+  assert.equal(result.status, 200);
+  assert.deepEqual({ configured: result.body.configured, available: result.body.available, model: result.body.model }, { configured: true, available: true, model: 'test-model' });
+  assert.equal(requests.length, 2);
+  for (const request of requests) {
+    assert.equal(new URL(request.url).searchParams.has('key'), false);
+    assert.equal(request.options.headers['x-goog-api-key'], 'test-only-key');
+  }
+  const prompt = JSON.parse(requests[1].options.body).contents[0].parts[0].text;
+  assert.match(prompt, /Dante connection test/);
+  assert.doesNotMatch(prompt, /user|workspace|policy|content/i);
+});
+
+test('Gemini connection test turns provider 403 into safe actionable status', async t => {
+  const oldKey = process.env.GEMINI_API_KEY;
+  const oldFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test-only-key';
+  globalThis.fetch = async () => new Response(JSON.stringify({ error: { code: 403, status: 'PERMISSION_DENIED', message: 'internal details not for the client' } }), { status: 403 });
+  t.after(() => { globalThis.fetch = oldFetch; if (oldKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = oldKey; });
+
+  const result = await apiRequest('/api/gemini/test', { adapter: makeAdapter(), body: {} });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.available, false);
+  assert.match(result.body.message, /project access to Gemini/);
+  assert.doesNotMatch(JSON.stringify(result.body), /internal details|test-only-key/);
+});
+
+test('image review keeps the Gemini key out of the URL and sends the opted-in image', async t => {
+  const oldKey = process.env.GEMINI_API_KEY;
+  const oldFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test-only-key';
+  let sentRequest;
+  globalThis.fetch = async (url, options) => {
+    sentRequest = { url: String(url), options };
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({
+      visibleText: [], logoAssessment: 'No logo reference selected.', contrastWarnings: [], limitations: ['Advisory visual estimate.']
+    }) }] } }] }), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = oldFetch; if (oldKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = oldKey; });
+
+  const result = await apiRequest('/api/images/review', { adapter: makeAdapter(), body: {
+    name: 'test.png', mimeType: 'image/png', data: Buffer.from('12345678').toString('base64'), aiConsent: true
+  } });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.imageReviews[0].method, 'gemini-visual-advisory');
+  assert.equal(new URL(sentRequest.url).searchParams.has('key'), false);
+  assert.equal(sentRequest.options.headers['x-goog-api-key'], 'test-only-key');
+  const parts = JSON.parse(sentRequest.options.body).contents[0].parts;
+  assert.ok(parts.some(part => part.inline_data?.mime_type === 'image/png'));
 });
 
 test('only an admin can open the private original policy document', async () => {

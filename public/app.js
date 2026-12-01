@@ -92,13 +92,17 @@ function renderIntegrationStatus() {
     node.innerHTML = '<b>Public demo — no account required.</b><span> Changes are saved only in this browser. Gemini is disabled in this demo.</span>';
     return;
   }
+  const check = integrationConfig.geminiCheck;
   const gemini = integrationConfig.geminiConfigured
-    ? `Gemini assist is available (${escapeHtml(integrationConfig.geminiModel)}); it runs only when the reviewer opts in.`
+    ? check
+      ? escapeHtml(check.message)
+      : `Gemini key is configured (${escapeHtml(integrationConfig.geminiModel)}); run a test to verify generation access.`
     : 'Gemini is not configured, so rule checks stay in manual review.';
   const database = integrationConfig.supabaseConnected
     ? 'Supabase Postgres is connected; workspace state is protected by your signed-in account.'
     : 'Supabase is not connected; this workspace saves to local JSON.';
-  node.innerHTML = `<b>${gemini}</b><span> ${escapeHtml(database)}</span>`;
+  const canTest = integrationConfig.geminiConfigured && appState?.workspaceAccess?.role === 'admin';
+  node.innerHTML = `<b>${gemini}</b><span> ${escapeHtml(database)}</span>${canTest ? '<small>The test sends one fixed, synthetic sentence to Google and does not save it.</small><button class="quiet-button" type="button" id="test-gemini-connection">Run Gemini test</button>' : ''}`;
 }
 
 function renderTrendChart() {
@@ -306,6 +310,11 @@ function updateSelectedSourceHint() {
   const label = $('#form-current-fact');
   const source = appState?.sources?.find(item => item.id === select?.value);
   if (label) label.textContent = source ? source.kind === 'fact' || !source.kind ? `${source.value} ${source.unit}` : source.guidance : 'Choose an approved source';
+  const consent = $('#content-form .ai-consent');
+  const consentText = consent?.querySelector('span');
+  const usesGemini = source?.kind === 'rule';
+  consent?.classList.toggle('hidden', !usesGemini || !integrationConfig.geminiConfigured);
+  if (consentText && usesGemini) consentText.textContent = 'Allow Gemini to review this rule. If selected, the draft and approved rule are sent to Google; the result is advisory and a reviewer decides.';
 }
 
 function renderImpact() {
@@ -447,6 +456,21 @@ document.addEventListener('click', async event => {
   const resolveButton = event.target.closest('[data-resolve]');
   const openReview = event.target.closest('[data-open-review]');
   try {
+    const testGemini = event.target.closest('#test-gemini-connection');
+    if (testGemini) {
+      testGemini.disabled = true;
+      testGemini.textContent = 'Checking…';
+      try {
+        integrationConfig.geminiCheck = await api('/api/gemini/test', { purpose: 'connection-test' });
+        renderIntegrationStatus();
+        showToast(integrationConfig.geminiCheck.available ? 'Gemini connection confirmed.' : integrationConfig.geminiCheck.message);
+      } catch (error) {
+        integrationConfig.geminiCheck = { available: false, message: error.message };
+        renderIntegrationStatus();
+        showToast(error.message);
+      }
+      return;
+    }
     if (event.target.closest('#audit-export-csv')) { downloadAudit('csv'); return; }
     if (event.target.closest('#audit-export-json')) { downloadAudit('json'); return; }
     const openDocument = event.target.closest('[data-document-open]');

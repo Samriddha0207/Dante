@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createWorkspaceStore, WorkspaceWriteConflict } from '../app/lib/workspace-store.mjs';
 import { judgeWorkspaceId, readVerifiedSessionId } from '../app/lib/judge-demo.mjs';
-import { effectiveMonitorSchedule, handleRequest, seedState } from '../server.mjs';
+import { effectiveMonitorSchedule, geminiAccessMessage, handleRequest, readGeminiJson, seedState } from '../server.mjs';
 
 const sessionA = '9a947bc6-2065-4e8f-9193-301f36f16f91';
 const sessionB = 'da947bc6-2065-4e8f-9193-301f36f16f92';
@@ -25,6 +25,17 @@ test('monitor intervals reflect the actual hosted daily cadence', () => {
   assert.equal(effectiveMonitorSchedule(15, false), 15);
   assert.equal(effectiveMonitorSchedule(60, false), 60);
   assert.equal(effectiveMonitorSchedule(0, false), 1440);
+});
+
+test('Gemini provider errors are translated into safe actionable messages', async () => {
+  assert.match(geminiAccessMessage(403, 'PERMISSION_DENIED'), /project access to Gemini/);
+  const response = new Response(JSON.stringify({ error: { code: 403, status: 'PERMISSION_DENIED', message: 'private provider details and secret' } }), { status: 403 });
+  await assert.rejects(() => readGeminiJson(response), error => {
+    assert.equal(error.statusCode, 502);
+    assert.match(error.message, /Check the key’s Generative Language API restriction/);
+    assert.doesNotMatch(error.message, /private provider details|secret/);
+    return true;
+  });
 });
 
 test('optimistic workspace save refuses to overwrite a newer shared edit', async () => {
