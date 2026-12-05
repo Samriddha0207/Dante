@@ -6,6 +6,9 @@ import { createWorkspaceStore } from '../../lib/workspace-store.mjs';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
+// Keep JSON/base64 uploads below Vercel's standard 4.5 MB function payload cap.
+const MAX_REQUEST_BYTES = 4_400_000;
 
 async function dispatch(request) {
   const url = new URL(request.url);
@@ -17,6 +20,9 @@ async function dispatch(request) {
       persistence: process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ? 'supabase-postgres' : 'unconfigured'
     }, { headers: { 'Cache-Control': 'no-store' } });
   }
+
+  const declaredLength = Number(request.headers.get('content-length') || 0);
+  if (declaredLength > MAX_REQUEST_BYTES) return Response.json({ error: 'Request is too large. File uploads are limited to 3 MB.' }, { status: 413 });
 
   const token = request.headers.get('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1];
   if (!token) return Response.json({ error: 'Sign in to open this workspace.' }, { status: 401 });
@@ -32,7 +38,13 @@ async function dispatch(request) {
   if (authError || !authData.user) return Response.json({ error: 'Your session is no longer valid. Sign in again.' }, { status: 401 });
   const userId = authData.user.id;
   if (url.pathname === '/api/workspace/accept' && request.method === 'POST') {
-    const body = await request.json();
+    let body;
+    try {
+      const bodyBytes = Buffer.from(await request.arrayBuffer());
+      if (bodyBytes.length > MAX_REQUEST_BYTES) return Response.json({ error: 'Request is too large.' }, { status: 413 });
+      body = JSON.parse(bodyBytes.toString('utf8') || '{}');
+    }
+    catch { return Response.json({ error: 'Invitation request must contain valid JSON.' }, { status: 400 }); }
     const rawToken = String(body.token || '').trim();
     if (!rawToken || rawToken.length > 200) return Response.json({ error: 'Invalid invitation token.' }, { status: 400 });
     const inviteHash = createHash('sha256').update(rawToken).digest('hex');
@@ -109,10 +121,8 @@ async function dispatch(request) {
     save: workspaceStore.save
   };
 
-  const contentLength = Number(request.headers.get('content-length') || 0);
-  if (contentLength > 12_000_000) return Response.json({ error: 'Upload is too large. The current limit is 10 MB.' }, { status: 413 });
   const body = request.method === 'GET' || request.method === 'HEAD' ? null : Buffer.from(await request.arrayBuffer());
-  if (body?.length > 12_000_000) return Response.json({ error: 'Upload is too large. The current limit is 10 MB.' }, { status: 413 });
+  if (body?.length > MAX_REQUEST_BYTES) return Response.json({ error: 'Request is too large. File uploads are limited to 3 MB.' }, { status: 413 });
   const nodeRequest = {
     method: request.method,
     url: `${url.pathname}${url.search}`,

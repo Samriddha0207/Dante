@@ -62,6 +62,8 @@ Open [http://localhost:3000](http://localhost:3000). It serves the vanilla JavaS
 | `NEXT_PUBLIC_APP_URL` | Optional | Canonical app URL for invitation links. Set to `http://localhost:3000` for local testing and the production URL when deployed. |
 | `DANTE_SUBMISSION_LANDING` | Optional | Set to `1` only for the public landing deployment. It renders the sample landing and interactive walkthrough instead of the authenticated workspace. |
 
+Uploads to the app are limited to 3 MB so their base64 JSON requests stay within the standard Vercel Function payload limit. DOCX extraction also caps ZIP expansion at 25 MB and shows at most 250 candidate rules per document. The API route allows up to 60 seconds for document OCR and image review.
+
 Generate server secrets with:
 
 ```bash
@@ -111,7 +113,7 @@ After setting `GEMINI_API_KEY` and redeploying, sign in as a workspace admin and
 ## Verify a local build
 
 ```bash
-node --test tests/round3-features.test.mjs
+npm test
 npm run build
 ```
 

@@ -622,6 +622,13 @@ async function boot() {
 }
 
 function fileToBase64(file) {
-  return new Promise((resolve, reject) => { const reader = new FileReader(); reader.onerror = () => reject(new Error('Could not read the selected file.')); reader.onload = () => resolve(String(reader.result).split(',')[1] || ''); reader.readAsDataURL(file); });
+  return new Promise((resolve, reject) => {
+    if (!file || typeof file.size !== 'number') return reject(new Error('Choose a file to upload.'));
+    if (file.size > 3 * 1024 * 1024) return reject(new Error('This deployment accepts files up to 3 MB. Compress the file or use a smaller export.'));
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read the selected file.'));
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.readAsDataURL(file);
+  });
 }
 boot();

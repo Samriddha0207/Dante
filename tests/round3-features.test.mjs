@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { deflateRawSync } from 'node:zlib';
 import { handleRequest, seedState } from '../server.mjs';
 
 function blankPdf() {
@@ -20,6 +21,34 @@ function blankPdf() {
   pdf += offsets.slice(1).map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('');
   pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
   return Buffer.from(pdf);
+}
+
+function docxWithDeclaredExpansion(expandedBytes, compressedPayload = Buffer.alloc(0), compression = 0) {
+  const name = Buffer.from('word/document.xml');
+  const local = Buffer.alloc(30 + name.length);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(compression, 8);
+  local.writeUInt32LE(compressedPayload.length, 18);
+  local.writeUInt32LE(compression === 0 ? expandedBytes : 0, 22);
+  local.writeUInt16LE(name.length, 26);
+  name.copy(local, 30);
+  const central = Buffer.alloc(46 + name.length);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(compression, 10);
+  central.writeUInt32LE(compressedPayload.length, 20);
+  central.writeUInt32LE(compression === 0 ? expandedBytes : 0, 24);
+  central.writeUInt16LE(name.length, 28);
+  name.copy(central, 46);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(local.length + compressedPayload.length, 16);
+  return Buffer.concat([local, compressedPayload, central, end]);
 }
 
 function makeAdapter(state = seedState(), role = 'admin', withStorage = false) {
@@ -68,6 +97,17 @@ test('exact product-fact conflict is saved with evidence and routed for review',
   assert.match(item.finding.evidenceText, /200 GB/);
 });
 
+test('content longer than the declared review limit is rejected instead of silently truncated', async () => {
+  const adapter = makeAdapter();
+  const result = await apiRequest('/api/content/analyze', { adapter, body: {
+    title: 'Long draft', channel: 'Website', sourceId: 'pro-storage', language: 'en',
+    body: `The Pro plan includes 100 GB of storage. ${'x'.repeat(12001)}`, aiConsent: false
+  } });
+  assert.equal(result.status, 400);
+  assert.match(result.body.error, /12,000 characters/);
+  assert.equal(adapter.read().content.length, seedState().content.length);
+});
+
 test('scanned-PDF OCR requires consent, preserves page citations, and stays pending approval', async t => {
   const oldKey = process.env.GEMINI_API_KEY;
   const oldFetch = globalThis.fetch;
@@ -106,6 +146,29 @@ test('scanned-PDF OCR requires consent, preserves page citations, and stays pend
   assert.equal(opened.status, 200);
   assert.equal(opened.body.expiresInSeconds, 60);
   assert.match(opened.body.url, /signed-test/);
+});
+
+test('DOCX archive expansion is bounded before document extraction', async () => {
+  const adapter = makeAdapter();
+  const bomb = docxWithDeclaredExpansion(26 * 1024 * 1024);
+  const result = await apiRequest('/api/documents/ingest', { adapter, body: {
+    name: 'oversized-expansion.docx', data: bomb.toString('base64'), language: 'en'
+  } });
+  assert.equal(result.status, 400);
+  assert.match(result.body.error, /expands beyond the 25 MB processing limit/);
+  assert.equal(adapter.read().documents.length, 0);
+});
+
+test('DOCX size metadata cannot hide a compressed expansion bomb', async () => {
+  const adapter = makeAdapter();
+  const compressed = deflateRawSync(Buffer.alloc(26 * 1024 * 1024, 65));
+  const bomb = docxWithDeclaredExpansion(0, compressed, 8);
+  const result = await apiRequest('/api/documents/ingest', { adapter, body: {
+    name: 'underreported-expansion.docx', data: bomb.toString('base64'), language: 'en'
+  } });
+  assert.equal(result.status, 400);
+  assert.match(result.body.error, /expands beyond the 25 MB processing limit/);
+  assert.equal(adapter.read().documents.length, 0);
 });
 
 test('admin Gemini connection test checks model access then performs one synthetic generation', async t => {

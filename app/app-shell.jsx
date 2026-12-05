@@ -23,13 +23,18 @@ function AuthForm() {
   const [busy, setBusy] = useState(false);
   const submit = async (event) => {
     event.preventDefault(); setBusy(true); setMessage('');
-    const result = mode === 'signin'
-      ? await supabase.auth.signInWithPassword({ email, password })
-      : await supabase.auth.signUp({ email, password, options:{emailRedirectTo:`${window.location.origin}${window.location.pathname}${window.location.search}`} });
-    setBusy(false);
-    if (result.error) setMessage(result.error.message);
-    else if (mode === 'signup' && !result.data.session) setMessage('Check your inbox to confirm your email, then sign in.');
-    else setMessage('Signed in. Loading your workspace…');
+    try {
+      const result = mode === 'signin'
+        ? await supabase.auth.signInWithPassword({ email, password })
+        : await supabase.auth.signUp({ email, password, options:{emailRedirectTo:`${window.location.origin}${window.location.pathname}${window.location.search}`} });
+      if (result.error) setMessage(result.error.message);
+      else if (mode === 'signup' && !result.data.session) setMessage('Check your inbox to confirm your email, then sign in.');
+      else setMessage('Signed in. Loading your workspace…');
+    } catch {
+      setMessage('Could not reach Supabase Auth. Check your connection and try again.');
+    } finally {
+      setBusy(false);
+    }
   };
   return <main className="dante-auth-wrap"><section className="dante-auth-card">
     <div className="dante-topbrand"><span className="dante-mark">d.</span><span>Dante<small>brand intelligence</small></span></div>

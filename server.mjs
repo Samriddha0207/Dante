@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { lookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 import { createHash, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
+import { inflateRawSync } from 'node:zlib';
 import https from 'node:https';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -14,6 +15,7 @@ const dataDir = path.join(root, 'data');
 const stateFile = path.join(dataDir, 'demo-state.json');
 const actor = 'Dante reviewer';
 const requestStore = new AsyncLocalStorage();
+const MAX_UPLOAD_FILE_BYTES = 3 * 1024 * 1024;
 const nonPublicAddresses = new BlockList();
 for (const [address, prefix, family] of [
   ['0.0.0.0',8,'ipv4'], ['10.0.0.0',8,'ipv4'], ['100.64.0.0',10,'ipv4'], ['127.0.0.0',8,'ipv4'], ['169.254.0.0',16,'ipv4'], ['172.16.0.0',12,'ipv4'],
@@ -244,6 +246,65 @@ async function readBody(req) {
     if (raw.length > 12_000_000) throw new Error('Request is too large.');
   }
   return raw ? JSON.parse(raw) : {};
+}
+
+function validateDocxArchive(bytes) {
+  const maxExpandedBytes = 25 * 1024 * 1024;
+  const signature = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+  const eocd = bytes.lastIndexOf(signature);
+  if (eocd < 0 || eocd + 22 > bytes.length) return 'The DOCX archive is incomplete or invalid.';
+  const commentLength = bytes.readUInt16LE(eocd + 20);
+  if (eocd + 22 + commentLength !== bytes.length) return 'The DOCX archive has invalid trailing data.';
+  const disk = bytes.readUInt16LE(eocd + 4);
+  const centralDisk = bytes.readUInt16LE(eocd + 6);
+  const diskEntries = bytes.readUInt16LE(eocd + 8);
+  const entryCount = bytes.readUInt16LE(eocd + 10);
+  const directorySize = bytes.readUInt32LE(eocd + 12);
+  const directoryOffset = bytes.readUInt32LE(eocd + 16);
+  if (disk || centralDisk || diskEntries !== entryCount || entryCount === 0xffff || directorySize === 0xffffffff || directoryOffset === 0xffffffff || entryCount > 2000 || directoryOffset + directorySize > eocd) {
+    return 'The DOCX archive uses an unsupported or invalid ZIP layout.';
+  }
+  let cursor = directoryOffset;
+  let expandedTotal = 0;
+  let hasDocumentXml = false;
+  for (let index = 0; index < entryCount; index += 1) {
+    if (cursor + 46 > directoryOffset + directorySize || bytes.readUInt32LE(cursor) !== 0x02014b50) return 'The DOCX archive directory is invalid.';
+    const compressedSize = bytes.readUInt32LE(cursor + 20);
+    const expandedSize = bytes.readUInt32LE(cursor + 24);
+    const flags = bytes.readUInt16LE(cursor + 8);
+    const compression = bytes.readUInt16LE(cursor + 10);
+    const nameLength = bytes.readUInt16LE(cursor + 28);
+    const extraLength = bytes.readUInt16LE(cursor + 30);
+    const entryCommentLength = bytes.readUInt16LE(cursor + 32);
+    const end = cursor + 46 + nameLength + extraLength + entryCommentLength;
+    if (end > directoryOffset + directorySize || compressedSize === 0xffffffff || expandedSize === 0xffffffff || flags & 1) return 'The DOCX archive contains an invalid or unsupported ZIP entry.';
+    const name = bytes.subarray(cursor + 46, cursor + 46 + nameLength).toString('utf8');
+    if (name === 'word/document.xml') hasDocumentXml = true;
+    const remainingBudget = maxExpandedBytes - expandedTotal;
+    if (expandedSize > remainingBudget) return 'The DOCX expands beyond the 25 MB processing limit.';
+    if (![0, 8].includes(compression)) return 'The DOCX archive uses an unsupported compression method.';
+    const localOffset = bytes.readUInt32LE(cursor + 42);
+    if (localOffset + 30 > directoryOffset || bytes.readUInt32LE(localOffset) !== 0x04034b50) return 'The DOCX archive has an invalid local file entry.';
+    const localNameLength = bytes.readUInt16LE(localOffset + 26);
+    const localExtraLength = bytes.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > directoryOffset || bytes.readUInt16LE(localOffset + 8) !== compression) return 'The DOCX archive has inconsistent file metadata.';
+    let actualExpandedSize;
+    if (compression === 0) actualExpandedSize = compressedSize;
+    else {
+      try { actualExpandedSize = inflateRawSync(bytes.subarray(dataStart, dataEnd), { maxOutputLength: remainingBudget + 1 }).length; }
+      catch (error) {
+        if (error.code === 'ERR_BUFFER_TOO_LARGE') return 'The DOCX expands beyond the 25 MB processing limit.';
+        return 'The DOCX archive contains an invalid compressed entry.';
+      }
+    }
+    if (actualExpandedSize !== expandedSize || actualExpandedSize > remainingBudget) return actualExpandedSize > remainingBudget ? 'The DOCX expands beyond the 25 MB processing limit.' : 'The DOCX archive has inconsistent expanded-size metadata.';
+    expandedTotal += actualExpandedSize;
+    cursor = end;
+  }
+  if (cursor !== directoryOffset + directorySize || !hasDocumentXml) return 'The uploaded file is not a valid DOCX document.';
+  return '';
 }
 
 function quantities(text, unit) {
@@ -657,7 +718,7 @@ export async function handleRequest(req, res, adapter = null) {
       if (req.method === 'POST' && url.pathname === '/api/assets/logo') {
         if (requireRole(res, ['admin'])) return;
         const body=await readBody(req); const name=String(body.name||'').slice(0,120); const mime=String(body.mimeType||''); const bytes=Buffer.from(String(body.data||''),'base64');
-        if(!['image/png','image/jpeg','image/webp'].includes(mime)||bytes.length<8||bytes.length>4_000_000||!String(body.guidance||'').trim()) return json(res,400,{error:'Provide a short logo description and a PNG, JPEG or WebP under 4 MB.'});
+        if(!['image/png','image/jpeg','image/webp'].includes(mime)||bytes.length<8||bytes.length>MAX_UPLOAD_FILE_BYTES||!String(body.guidance||'').trim()) return json(res,400,{error:'Provide a short logo description and a PNG, JPEG or WebP up to 3 MB.'});
         const existing=(state.sources||[]).find(row=>row.id===body.sourceId&&row.kind==='asset'&&row.status==='approved');
         if(body.sourceId&&!existing)return json(res,404,{error:'Approved logo asset not found.'});
         const id=existing?.id||`logo-${Date.now()}`; const storagePath=`${requestStore.getStore()?.workspaceId||'local'}/logos/${id}/v${(existing?.version||0)+1}/${name.replace(/[^\w.-]+/g,'-')}`;
@@ -720,10 +781,14 @@ export async function handleRequest(req, res, adapter = null) {
         const name = String(body.name || '').trim().slice(0, 180);
         const base64 = String(body.data || '').replace(/^data:[^,]+,/, '');
         const bytes = Buffer.from(base64, 'base64');
-        if (!/\.(pdf|docx)$/i.test(name) || bytes.length < 8 || bytes.length > 8_000_000) return json(res, 400, { error: 'Upload a PDF or DOCX file under 8 MB.' });
+        if (!/\.(pdf|docx)$/i.test(name) || bytes.length < 8 || bytes.length > MAX_UPLOAD_FILE_BYTES) return json(res, 400, { error: 'Upload a PDF or DOCX file up to 3 MB.' });
         const isPdf = /\.pdf$/i.test(name);
         if (isPdf && !bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) return json(res, 400, { error: 'The file does not have a valid PDF signature.' });
         if (!isPdf && !bytes.subarray(0, 2).equals(Buffer.from('PK'))) return json(res, 400, { error: 'The file does not have a valid DOCX signature.' });
+        if (!isPdf) {
+          const archiveError = validateDocxArchive(bytes);
+          if (archiveError) return json(res, 400, { error: archiveError });
+        }
         try {
           let pages = [];
           if (isPdf) {
@@ -750,7 +815,16 @@ export async function handleRequest(req, res, adapter = null) {
             pages = pages.map(page => ocrTextByPage.has(page.pageNumber) ? { ...page, text: ocrTextByPage.get(page.pageNumber) } : page);
           }
           const docId = `doc-${Date.now()}`;
-          const candidates = pages.flatMap(row => extractRuleCandidates(row.text, isPdf ? 'pageNumber' : 'paragraphNumber', () => isPdf ? row.pageNumber : row.paragraphNumber).map(candidate => ({ ...candidate, id: `${docId}-${row.pageNumber || row.paragraphNumber}-${candidate.id}` })));
+          const candidates = [];
+          let candidatesTruncated = false;
+          for (const row of pages) {
+            const found = extractRuleCandidates(row.text, isPdf ? 'pageNumber' : 'paragraphNumber', () => isPdf ? row.pageNumber : row.paragraphNumber);
+            if (candidates.length + found.length > 250) candidatesTruncated = true;
+            for (const candidate of found.slice(0, Math.max(0, 250 - candidates.length))) {
+              candidates.push({ ...candidate, id: `${docId}-${row.pageNumber || row.paragraphNumber}-${candidate.id}` });
+            }
+            if (candidates.length >= 250) break;
+          }
           const storagePath = `${requestStore.getStore()?.workspaceId || 'local'}/policies/${docId}/${name.replace(/[^\w.-]+/g, '-')}`;
           if (requestStore.getStore()?.service) {
             const { error } = await requestStore.getStore().service.storage.from('dante-sources').upload(storagePath, bytes, { contentType: isPdf ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', upsert: false });
@@ -760,6 +834,7 @@ export async function handleRequest(req, res, adapter = null) {
           if (ocrPages.length) warnings.push(`Gemini OCR was used for page(s) ${ocrPages.join(', ')}. Verify every extracted quote against the original before approval.`);
           if (ocrPages.some(pageNumber => !ocrTextByPage.has(pageNumber))) warnings.push('Gemini could not transcribe every scanned page; review the original and add any missing rules manually.');
           if (!candidates.length) warnings.push('No likely rule statements were detected; add rules manually or upload a text-based document.');
+          if (candidatesTruncated) warnings.push('Only the first 250 candidate rules are shown. Review the original document for additional rules.');
           const doc = { id: docId, name, type: isPdf ? 'pdf' : 'docx', language: documentLanguage, status: 'pending_review', uploadedAt: new Date().toISOString(), uploadedBy: requestStore.getStore()?.actor || actor, pageCount: pages.length, candidates, ocrUsed: ocrPages.length > 0, ocrPages, storagePath: requestStore.getStore()?.service ? storagePath : null, extractionWarnings: warnings };
           state.documents ||= []; state.documents.unshift(doc);
           state.audit.push(makeAudit('document_ingested', `Extracted ${candidates.length} candidate rule(s) from ${name}; administrator approval is required.`, { documentId: docId }));
@@ -800,7 +875,7 @@ export async function handleRequest(req, res, adapter = null) {
         if (body.aiConsent !== true) return json(res, 400, { error: 'Choose to send this image to Gemini before starting the AI image review.' });
         if (!process.env.GEMINI_API_KEY) return json(res, 503, { error: 'Gemini is not configured. Add GEMINI_API_KEY on the server to enable image review.' });
         const mimeType = String(body.mimeType || ''); const data = String(body.data || '').replace(/^data:[^,]+,/, ''); const bytes = Buffer.from(data, 'base64');
-        if (!['image/png','image/jpeg','image/webp'].includes(mimeType) || bytes.length < 8 || bytes.length > 4_000_000) return json(res, 400, { error: 'Use a PNG, JPEG or WebP image under 4 MB.' });
+        if (!['image/png','image/jpeg','image/webp'].includes(mimeType) || bytes.length < 8 || bytes.length > MAX_UPLOAD_FILE_BYTES) return json(res, 400, { error: 'Use a PNG, JPEG or WebP image up to 3 MB.' });
         const requestedLogoId = String(body.logoSourceId || '').trim();
         const reference = requestedLogoId ? (state.sources || []).find(item => item.id === requestedLogoId && item.status === 'approved' && item.kind === 'asset') : null;
         if (requestedLogoId && !reference) return json(res, 400, { error: 'Choose an approved logo reference from this workspace, or clear the selection.' });
@@ -1033,11 +1108,12 @@ export async function handleRequest(req, res, adapter = null) {
         const title = String(body.title || '').trim();
         const text = String(body.body || '').trim();
         if (!title || !text) return json(res, 400, { error: 'Add a title and content to review.' });
+        if (title.length > 140 || text.length > 12000) return json(res, 400, { error: 'Content title is limited to 140 characters and draft text to 12,000 characters.' });
         const source = state.sources.find(item => item.id === String(body.sourceId || '') && item.status === 'approved');
         if (!source || source.kind === 'asset') return json(res, 400, { error: 'Choose an approved fact, rule, or term this content relies on.' });
         const now = new Date().toISOString();
         const item = {
-          id: `content-${Date.now()}`, title: title.slice(0, 140), channel: String(body.channel || 'Web'), campaign:String(body.campaign||'Unassigned').trim().slice(0,100), createdBy:requestStore.getStore()?.actor||actor, language:normalizeLanguageTag(body.language), body: text.slice(0, 12000),
+          id: `content-${Date.now()}`, title, channel: String(body.channel || 'Web'), campaign:String(body.campaign||'Unassigned').trim().slice(0,100), createdBy:requestStore.getStore()?.actor||actor, language:normalizeLanguageTag(body.language), body: text,
           linkedSourceIds: [source.id], sourceVersions: { [source.id]: source.version },
           status: 'current', createdAt: now, reviewedAt: now, finding: null, aiConsent: body.aiConsent === true
         };
