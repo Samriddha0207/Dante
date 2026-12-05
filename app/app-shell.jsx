@@ -153,7 +153,7 @@ export default function AppShell() {
   if(!ready) return <main className="dante-loading">Loading Dante…</main>;
   if(!supabase) return <main className="dante-loading"><b>Deployment setup needed</b><p>Add the Supabase URL and publishable key to this Vercel project’s environment variables, then redeploy.</p></main>;
   if(!session) return <AuthForm/>;
-  if(error) return <main className="dante-loading"><b>Workspace setup needed</b><p>{error}</p><p>Apply <code>supabase/schema.sql</code> and <code>supabase/round3_migration.sql</code> in the Supabase SQL Editor, then refresh. Set the server-only Supabase service role key in Vercel.</p><button className="dante-button secondary" onClick={()=>supabase.auth.signOut()}>Sign out</button></main>;
+  if(error) return <main className="dante-loading"><b>Workspace setup needed</b><p>{error}</p><p>Apply <code>supabase/schema.sql</code>, <code>supabase/round3_migration.sql</code>, and <code>supabase/round4_uploads_migration.sql</code> in the Supabase SQL Editor, then refresh. Set the server-only Supabase service role key in Vercel.</p><button className="dante-button secondary" onClick={()=>supabase.auth.signOut()}>Sign out</button></main>;
   return <main>
     <header className="dante-topbar"><div className="dante-topbrand"><span className="dante-mark">d.</span><span>Dante<small>brand intelligence</small></span></div><div className="dante-user-actions"><span className="dante-user-email">{session.user.email}</span><button className="dante-button secondary" onClick={()=>supabase.auth.signOut()}>Sign out</button></div></header>
     <Analytics state={state} range={range} setRange={setRange}/>

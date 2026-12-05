@@ -168,10 +168,15 @@ using (bucket_id = 'dante-sources' and exists (
   where wm.workspace_id::text = (storage.foldername(name))[1] and wm.user_id = (select auth.uid())
 ));
 create policy "workspace members add private Dante uploads" on storage.objects for insert to authenticated
-with check (bucket_id = 'dante-sources' and exists (
-  select 1 from public.workspace_members wm
-  where wm.workspace_id::text = (storage.foldername(name))[1] and wm.user_id = (select auth.uid())
-));
+with check (bucket_id = 'dante-sources'
+  and (storage.foldername(name))[2] in ('policies','images','logos')
+  and exists (
+    select 1 from public.workspace_members wm
+    where wm.workspace_id::text = (storage.foldername(name))[1]
+      and wm.user_id = (select auth.uid())
+      and ((storage.foldername(name))[2] <> 'logos' or wm.role = 'admin')
+  )
+);
 
 -- Compatibility state store for the current interactive prototype. Each signed-in
 -- user receives an isolated workspace snapshot; the normalized tables above remain

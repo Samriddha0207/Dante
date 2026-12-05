@@ -550,7 +550,7 @@ document.addEventListener('submit', async event => {
   try {
   if(event.target.id==='logo-upload-form'){
     event.preventDefault();const form=new FormData(event.target);const file=form.get('file');
-    try{const data=await fileToBase64(file);appState=await api('/api/assets/logo',{sourceId:form.get('sourceId')||undefined,name:file.name,data,mimeType:file.type,guidance:form.get('guidance')});render();event.target.reset();showToast('Logo or new logo version submitted for approval.');}catch(error){showToast(error.message);}
+    try{const upload=await uploadPrivateFile(file,'logos');appState=await api('/api/assets/logo',{sourceId:form.get('sourceId')||undefined,name:file.name,...upload,mimeType:file.type,guidance:form.get('guidance')});render();event.target.reset();showToast('Logo or new logo version submitted for approval.');}catch(error){showToast(error.message);}
   }
   if(event.target.id==='workspace-invite-form'){
     event.preventDefault();const form=new FormData(event.target);
@@ -562,12 +562,12 @@ document.addEventListener('submit', async event => {
   }
   if (event.target.id === 'document-upload-form') {
     event.preventDefault(); const form = new FormData(event.target); const file = form.get('file');
-    try { const data = await fileToBase64(file); appState = await api('/api/documents/ingest', { name:file.name, data, language:form.get('language') || 'en', ocrConsent:form.get('ocrConsent') === 'on' }); render(); event.target.reset(); showToast('Document extracted. Verify every OCR-assisted quote against the original before approval.'); }
+    try { const upload = await uploadPrivateFile(file,'policies'); appState = await api('/api/documents/ingest', { name:file.name, ...upload, language:form.get('language') || 'en', ocrConsent:form.get('ocrConsent') === 'on' }); render(); event.target.reset(); showToast('Document extracted. Verify every OCR-assisted quote against the original before approval.'); }
     catch (error) { showToast(error.message); }
   }
   if (event.target.id === 'image-review-form') {
     event.preventDefault(); const form = new FormData(event.target); const file = form.get('file');
-    try { const data = await fileToBase64(file); appState = await api('/api/images/review', { name:file.name, data, mimeType:file.type, logoSourceId:form.get('logoSourceId') || undefined, context:form.get('context'), aiConsent:form.get('aiConsent') === 'on' }); render(); event.target.reset(); showToast('Visual review saved. Verify the advisory findings manually.'); }
+    try { const upload = await uploadPrivateFile(file,'images'); appState = await api('/api/images/review', { name:file.name, ...upload, mimeType:file.type, logoSourceId:form.get('logoSourceId') || undefined, context:form.get('context'), aiConsent:form.get('aiConsent') === 'on' }); render(); event.target.reset(); showToast('Visual review saved. Verify the advisory findings manually.'); }
     catch (error) { showToast(error.message); }
   }
   if (event.target.id === 'source-update-form') {
@@ -595,7 +595,7 @@ document.addEventListener('submit', async event => {
   if (event.target.id === 'monitor-create-form') {
     event.preventDefault();
     const form = new FormData(event.target);
-    try { appState = await api('/api/monitors/create', { title: form.get('title'), url: form.get('url'), sourceId: form.get('sourceId'), scheduleMinutes: Number(form.get('scheduleMinutes')) }); render(); event.target.reset(); showToast('Initial snapshot captured. Approve it to start scheduled checks.'); }
+    try { appState = await api('/api/monitors/create', { title: form.get('title'), url: form.get('url'), sourceType: form.get('sourceType') || 'webpage', sourceId: form.get('sourceId'), scheduleMinutes: Number(form.get('scheduleMinutes')) }); render(); event.target.reset(); showToast('Initial snapshot captured. Approve it to start scheduled checks.'); }
     catch (error) { showToast(error.message); }
   }
   if (event.target.id === 'evaluation-label-form') {
@@ -630,5 +630,39 @@ function fileToBase64(file) {
     reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
     reader.readAsDataURL(file);
   });
+}
+
+async function uploadPrivateFile(file, area) {
+  if (!file || typeof file.size !== 'number') throw new Error('Choose a file to upload.');
+  // The standalone local prototype has no Supabase session; preserve its small-file path.
+  if (window.DanteDemo?.standalone || !integrationConfig.supabaseConnected) {
+    return { data: await fileToBase64(file) };
+  }
+  if (file.size > 10 * 1024 * 1024) throw new Error('Files must be 10 MB or smaller.');
+  const token = sessionStorage.getItem('dante-access-token');
+  const workspaceId = appState?.workspaceAccess?.workspaceId || sessionStorage.getItem('dante-workspace-id');
+  if (!token || !workspaceId || !integrationConfig.supabaseUrl || !integrationConfig.supabasePublishableKey) {
+    throw new Error('Secure upload is unavailable. Refresh the workspace and sign in again.');
+  }
+  const cleanName = String(file.name || 'upload').replace(/[^\w.-]+/g, '-').slice(-120) || 'upload';
+  const storagePath = `${workspaceId}/${area}/${crypto.randomUUID()}/${cleanName}`;
+  const encodedPath = storagePath.split('/').map(encodeURIComponent).join('/');
+  const response = await fetch(`${integrationConfig.supabaseUrl.replace(/\/$/, '')}/storage/v1/object/dante-sources/${encodedPath}`, {
+    method: 'POST',
+    headers: {
+      apikey: integrationConfig.supabasePublishableKey,
+      Authorization: `Bearer ${token}`,
+      'Content-Type': file.type || 'application/octet-stream',
+      'x-upsert': 'false'
+    },
+    body: file,
+    cache: 'no-store'
+  });
+  if (!response.ok) {
+    if (response.status === 413) throw new Error('Supabase rejected the file size. Keep uploads at or below 10 MB.');
+    if (response.status === 401 || response.status === 403) throw new Error('Your workspace role cannot upload this file, or your sign-in expired.');
+    throw new Error('Could not save the file to private workspace storage. Check the Supabase storage migration and retry.');
+  }
+  return { storagePath };
 }
 boot();

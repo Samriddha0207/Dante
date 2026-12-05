@@ -15,7 +15,7 @@ const dataDir = path.join(root, 'data');
 const stateFile = path.join(dataDir, 'demo-state.json');
 const actor = 'Dante reviewer';
 const requestStore = new AsyncLocalStorage();
-const MAX_UPLOAD_FILE_BYTES = 3 * 1024 * 1024;
+const MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024;
 const nonPublicAddresses = new BlockList();
 for (const [address, prefix, family] of [
   ['0.0.0.0',8,'ipv4'], ['10.0.0.0',8,'ipv4'], ['100.64.0.0',10,'ipv4'], ['127.0.0.0',8,'ipv4'], ['169.254.0.0',16,'ipv4'], ['172.16.0.0',12,'ipv4'],
@@ -246,6 +246,35 @@ async function readBody(req) {
     if (raw.length > 12_000_000) throw new Error('Request is too large.');
   }
   return raw ? JSON.parse(raw) : {};
+}
+
+export function isWorkspaceUploadPath(storagePath, workspaceId, area) {
+  const value = String(storagePath || '');
+  return ['policies','images','logos'].includes(area)
+    && Boolean(workspaceId)
+    && value.startsWith(`${workspaceId}/${area}/`)
+    && value.length <= 500
+    && value.split('/').every(part => part && part !== '.' && part !== '..');
+}
+
+async function readPrivateUpload(body, area) {
+  if (!body.storagePath) return null;
+  const adapter = requestStore.getStore();
+  const storagePath = String(body.storagePath);
+  if (!adapter?.service || !isWorkspaceUploadPath(storagePath, adapter.workspaceId, area)) {
+    throw Object.assign(new Error('The uploaded file is not in this workspace’s private storage.'), { statusCode: 400 });
+  }
+  const { data, error } = await adapter.service.storage.from('dante-sources').download(storagePath);
+  if (error || !data) throw Object.assign(new Error('Could not read the uploaded file from private workspace storage.'), { statusCode: 400 });
+  const bytes = Buffer.from(await data.arrayBuffer());
+  if (!bytes.length || bytes.length > MAX_UPLOAD_FILE_BYTES) throw Object.assign(new Error('The stored file is empty or exceeds the 10 MB processing limit.'), { statusCode: 413 });
+  return { bytes, storagePath };
+}
+
+async function discardPrivateUpload(storagePath, area) {
+  const adapter = requestStore.getStore();
+  if (!adapter?.service || !isWorkspaceUploadPath(storagePath, adapter.workspaceId, area)) return;
+  try { await adapter.service.storage.from('dante-sources').remove([storagePath]); } catch { /* Best-effort cleanup of a failed intake upload. */ }
 }
 
 function validateDocxArchive(bytes) {
@@ -595,6 +624,21 @@ function readableWebText(html) {
   return { title: cleanTitle.slice(0, 200), text: body.slice(0, 30000) };
 }
 
+export function parseWordPressPage(payload) {
+  if (!payload || !Number.isSafeInteger(Number(payload.id)) || !['page', 'post'].includes(payload.type) || payload.status !== 'publish') {
+    throw new Error('This is not a published WordPress page or post response.');
+  }
+  const titleHtml = String(payload.title?.rendered || '');
+  const contentHtml = String(payload.content?.rendered || payload.excerpt?.rendered || '');
+  const link = String(payload.link || '');
+  let sourceUrl;
+  try { sourceUrl = new URL(link); } catch { throw new Error('WordPress returned an invalid public content link.'); }
+  if (sourceUrl.protocol !== 'https:' || sourceUrl.username || sourceUrl.password) throw new Error('WordPress content links must use public HTTPS.');
+  const parsed = readableWebText(`<title>${titleHtml}</title><main>${contentHtml}</main>`);
+  const title = readableWebText(titleHtml).text.replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (parsed.text.length < 20) throw new Error('This WordPress item does not contain enough readable text to monitor.');
+  return { title: title || parsed.title, text: parsed.text, sourceUrl: sourceUrl.href };
+}
 async function fetchPublicPage(input) {
   let checked = await assertPublicUrl(input);
   let url = checked.url;
@@ -609,10 +653,16 @@ async function fetchPublicPage(input) {
       continue;
     }
     if (response.status < 200 || response.status >= 300) throw new Error(`The webpage returned HTTP ${response.status}.`);
-    if (!/text\/html|application\/xhtml\+xml/i.test(response.headers['content-type'] || '')) throw new Error('This URL did not return an HTML webpage.');
-    const html = response.body || '';
-    const page = readableWebText(html);
-    if (page.text.length < 40) throw new Error('Too little text was returned in the page HTML. This page may rely on client-side rendering, which this monitor cannot capture yet.');
+    const contentType = response.headers['content-type'] || '';
+    let page;
+    if (/text\/html|application\/xhtml\+xml/i.test(contentType)) {
+      page = readableWebText(response.body || '');
+      if (page.text.length < 40) throw new Error('Too little text was returned in the page HTML. This page may rely on client-side rendering, which this monitor cannot capture yet.');
+    } else if (/application\/json/i.test(contentType)) {
+      let record;
+      try { record = JSON.parse(response.body || ''); } catch { throw new Error('The WordPress REST API returned invalid JSON.'); }
+      page = parseWordPressPage(record);
+    } else throw new Error('Use a public HTML page or a published WordPress REST API page/post URL.');
     return { ...page, finalUrl: url.href, hash: createHash('sha256').update(page.text).digest('hex'), checkedAt: new Date().toISOString() };
   }
   throw new Error('Could not fetch this webpage.');
@@ -717,12 +767,14 @@ export async function handleRequest(req, res, adapter = null) {
 
       if (req.method === 'POST' && url.pathname === '/api/assets/logo') {
         if (requireRole(res, ['admin'])) return;
-        const body=await readBody(req); const name=String(body.name||'').slice(0,120); const mime=String(body.mimeType||''); const bytes=Buffer.from(String(body.data||''),'base64');
-        if(!['image/png','image/jpeg','image/webp'].includes(mime)||bytes.length<8||bytes.length>MAX_UPLOAD_FILE_BYTES||!String(body.guidance||'').trim()) return json(res,400,{error:'Provide a short logo description and a PNG, JPEG or WebP up to 3 MB.'});
+        const body=await readBody(req); const name=String(body.name||'').slice(0,120); const mime=String(body.mimeType||'');
+        let uploaded; try { uploaded=await readPrivateUpload(body,'logos'); } catch(error) { return json(res,error.statusCode||400,{error:error.message}); }
+        const bytes=uploaded?.bytes || Buffer.from(String(body.data||''),'base64');
+        if(!['image/png','image/jpeg','image/webp'].includes(mime)||bytes.length<8||bytes.length>MAX_UPLOAD_FILE_BYTES||!String(body.guidance||'').trim()) { await discardPrivateUpload(uploaded?.storagePath,'logos'); return json(res,400,{error:'Provide a short logo description and a PNG, JPEG or WebP up to 10 MB.'}); }
         const existing=(state.sources||[]).find(row=>row.id===body.sourceId&&row.kind==='asset'&&row.status==='approved');
-        if(body.sourceId&&!existing)return json(res,404,{error:'Approved logo asset not found.'});
-        const id=existing?.id||`logo-${Date.now()}`; const storagePath=`${requestStore.getStore()?.workspaceId||'local'}/logos/${id}/v${(existing?.version||0)+1}/${name.replace(/[^\w.-]+/g,'-')}`;
-        if(requestStore.getStore()?.service){const {error}=await requestStore.getStore().service.storage.from('dante-sources').upload(storagePath,bytes,{contentType:mime,upsert:false});if(error)return json(res,500,{error:'Could not save logo to private workspace storage.'});}
+        if(body.sourceId&&!existing){await discardPrivateUpload(uploaded?.storagePath,'logos');return json(res,404,{error:'Approved logo asset not found.'});}
+        const id=existing?.id||`logo-${Date.now()}`; const storagePath=uploaded?.storagePath || `${requestStore.getStore()?.workspaceId||'local'}/logos/${id}/v${(existing?.version||0)+1}/${name.replace(/[^\w.-]+/g,'-')}`;
+        if(requestStore.getStore()?.service && !uploaded){const {error}=await requestStore.getStore().service.storage.from('dante-sources').upload(storagePath,bytes,{contentType:mime,upsert:false});if(error)return json(res,500,{error:'Could not save logo to private workspace storage.'});}
         if(existing){existing.pendingAsset={assetPath:requestStore.getStore()?.service?storagePath:null,assetData:requestStore.getStore()?.service?null:String(body.data),assetMime:mime,filename:name,guidance:String(body.guidance).trim().slice(0,500),submittedAt:new Date().toISOString(),submittedBy:requestStore.getStore()?.actor||actor};state.audit.push(makeAudit('logo_version_submitted',`Submitted a new logo version for ${existing.title}; the active asset remains unchanged pending approval.`,{sourceId:id}));await save(state);return json(res,202,state);}
         const source={id,title:`Logo asset: ${name}`,category:'Brand asset',kind:'asset',guidance:String(body.guidance).trim().slice(0,500),assetPath:requestStore.getStore()?.service?storagePath:null,assetData:requestStore.getStore()?.service?null:String(body.data),assetMime:mime,language:normalizeLanguageTag(body.language),version:0,status:'pending',history:[],updatedAt:new Date().toISOString()};
         state.sources.push(source);state.audit.push(makeAudit('logo_submitted',`Submitted ${name} as a pending logo reference.`,{sourceId:id}));await save(state);return json(res,201,state);
@@ -779,22 +831,23 @@ export async function handleRequest(req, res, adapter = null) {
       if (req.method === 'POST' && url.pathname === '/api/documents/ingest') {
         const body = await readBody(req);
         const name = String(body.name || '').trim().slice(0, 180);
+        let uploaded; try { uploaded=await readPrivateUpload(body,'policies'); } catch(error) { return json(res,error.statusCode||400,{error:error.message}); }
         const base64 = String(body.data || '').replace(/^data:[^,]+,/, '');
-        const bytes = Buffer.from(base64, 'base64');
-        if (!/\.(pdf|docx)$/i.test(name) || bytes.length < 8 || bytes.length > MAX_UPLOAD_FILE_BYTES) return json(res, 400, { error: 'Upload a PDF or DOCX file up to 3 MB.' });
+        const bytes = uploaded?.bytes || Buffer.from(base64, 'base64');
+        if (!/\.(pdf|docx)$/i.test(name) || bytes.length < 8 || bytes.length > MAX_UPLOAD_FILE_BYTES) { await discardPrivateUpload(uploaded?.storagePath,'policies'); return json(res, 400, { error: 'Upload a PDF or DOCX file up to 10 MB.' }); }
         const isPdf = /\.pdf$/i.test(name);
-        if (isPdf && !bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) return json(res, 400, { error: 'The file does not have a valid PDF signature.' });
-        if (!isPdf && !bytes.subarray(0, 2).equals(Buffer.from('PK'))) return json(res, 400, { error: 'The file does not have a valid DOCX signature.' });
+        if (isPdf && !bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) { await discardPrivateUpload(uploaded?.storagePath,'policies'); return json(res, 400, { error: 'The file does not have a valid PDF signature.' }); }
+        if (!isPdf && !bytes.subarray(0, 2).equals(Buffer.from('PK'))) { await discardPrivateUpload(uploaded?.storagePath,'policies'); return json(res, 400, { error: 'The file does not have a valid DOCX signature.' }); }
         if (!isPdf) {
           const archiveError = validateDocxArchive(bytes);
-          if (archiveError) return json(res, 400, { error: archiveError });
+          if (archiveError) { await discardPrivateUpload(uploaded?.storagePath,'policies'); return json(res, 400, { error: archiveError }); }
         }
         try {
           let pages = [];
           if (isPdf) {
             const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
             const pdf = await pdfjs.getDocument({ data: new Uint8Array(bytes), useSystemFonts: true }).promise;
-            if (pdf.numPages > 100) return json(res, 413, { error: 'PDF exceeds the 100 page limit.' });
+            if (pdf.numPages > 100) { await discardPrivateUpload(uploaded?.storagePath,'policies'); return json(res, 413, { error: 'PDF exceeds the 100 page limit.' }); }
             for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
               const page = await pdf.getPage(pageNumber);
               const content = await page.getTextContent();
@@ -809,8 +862,8 @@ export async function handleRequest(req, res, adapter = null) {
           const ocrPages = isPdf ? pages.filter(page => page.text.length < 30).map(page => page.pageNumber) : [];
           let ocrTextByPage = new Map();
           if (ocrPages.length) {
-            if (body.ocrConsent !== true) return json(res, 409, { error: `This PDF has pages with little or no extractable text (${ocrPages.slice(0, 12).join(', ')}${ocrPages.length > 12 ? ', …' : ''}). To use Gemini OCR, check the document OCR consent box and submit again. The PDF has not been sent to Gemini.` });
-            if (!process.env.GEMINI_API_KEY) return json(res, 503, { error: 'Gemini OCR is not configured. Add GEMINI_API_KEY on the server to process scanned pages.' });
+            if (body.ocrConsent !== true) { await discardPrivateUpload(uploaded?.storagePath,'policies'); return json(res, 409, { error: `This PDF has pages with little or no extractable text (${ocrPages.slice(0, 12).join(', ')}${ocrPages.length > 12 ? ', …' : ''}). To use Gemini OCR, check the document OCR consent box and submit again. The PDF has not been sent to Gemini.` }); }
+            if (!process.env.GEMINI_API_KEY) { await discardPrivateUpload(uploaded?.storagePath,'policies'); return json(res, 503, { error: 'Gemini OCR is not configured. Add GEMINI_API_KEY on the server to process scanned pages.' }); }
             ocrTextByPage = await transcribeScannedPdf(bytes, ocrPages);
             pages = pages.map(page => ocrTextByPage.has(page.pageNumber) ? { ...page, text: ocrTextByPage.get(page.pageNumber) } : page);
           }
@@ -825,8 +878,8 @@ export async function handleRequest(req, res, adapter = null) {
             }
             if (candidates.length >= 250) break;
           }
-          const storagePath = `${requestStore.getStore()?.workspaceId || 'local'}/policies/${docId}/${name.replace(/[^\w.-]+/g, '-')}`;
-          if (requestStore.getStore()?.service) {
+          const storagePath = uploaded?.storagePath || `${requestStore.getStore()?.workspaceId || 'local'}/policies/${docId}/${name.replace(/[^\w.-]+/g, '-')}`;
+          if (requestStore.getStore()?.service && !uploaded) {
             const { error } = await requestStore.getStore().service.storage.from('dante-sources').upload(storagePath, bytes, { contentType: isPdf ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', upsert: false });
             if (error) throw new Error('Could not securely save the source document. Apply the storage migration and check bucket access.');
           }
@@ -839,7 +892,7 @@ export async function handleRequest(req, res, adapter = null) {
           state.documents ||= []; state.documents.unshift(doc);
           state.audit.push(makeAudit('document_ingested', `Extracted ${candidates.length} candidate rule(s) from ${name}; administrator approval is required.`, { documentId: docId }));
           await save(state); return json(res, 201, state);
-        } catch (error) { return json(res, error.statusCode || 422, { error: error.message || 'Could not extract text from this document.' }); }
+        } catch (error) { await discardPrivateUpload(uploaded?.storagePath,'policies'); return json(res, error.statusCode || 422, { error: error.message || 'Could not extract text from this document.' }); }
       }
 
       if (req.method === 'POST' && url.pathname === '/api/documents/open-original') {
@@ -872,14 +925,15 @@ export async function handleRequest(req, res, adapter = null) {
 
       if (req.method === 'POST' && url.pathname === '/api/images/review') {
         const body = await readBody(req);
-        if (body.aiConsent !== true) return json(res, 400, { error: 'Choose to send this image to Gemini before starting the AI image review.' });
-        if (!process.env.GEMINI_API_KEY) return json(res, 503, { error: 'Gemini is not configured. Add GEMINI_API_KEY on the server to enable image review.' });
-        const mimeType = String(body.mimeType || ''); const data = String(body.data || '').replace(/^data:[^,]+,/, ''); const bytes = Buffer.from(data, 'base64');
-        if (!['image/png','image/jpeg','image/webp'].includes(mimeType) || bytes.length < 8 || bytes.length > MAX_UPLOAD_FILE_BYTES) return json(res, 400, { error: 'Use a PNG, JPEG or WebP image up to 3 MB.' });
+        if (body.aiConsent !== true) { await discardPrivateUpload(body.storagePath,'images'); return json(res, 400, { error: 'Choose to send this image to Gemini before starting the AI image review.' }); }
+        if (!process.env.GEMINI_API_KEY) { await discardPrivateUpload(body.storagePath,'images'); return json(res, 503, { error: 'Gemini is not configured. Add GEMINI_API_KEY on the server to enable image review.' }); }
+        const mimeType = String(body.mimeType || ''); let uploaded; try { uploaded=await readPrivateUpload(body,'images'); } catch(error) { return json(res,error.statusCode||400,{error:error.message}); }
+        const data = String(body.data || '').replace(/^data:[^,]+,/, ''); const bytes = uploaded?.bytes || Buffer.from(data, 'base64');
+        if (!['image/png','image/jpeg','image/webp'].includes(mimeType) || bytes.length < 8 || bytes.length > MAX_UPLOAD_FILE_BYTES) { await discardPrivateUpload(uploaded?.storagePath,'images'); return json(res, 400, { error: 'Use a PNG, JPEG or WebP image up to 10 MB.' }); }
         const requestedLogoId = String(body.logoSourceId || '').trim();
         const reference = requestedLogoId ? (state.sources || []).find(item => item.id === requestedLogoId && item.status === 'approved' && item.kind === 'asset') : null;
-        if (requestedLogoId && !reference) return json(res, 400, { error: 'Choose an approved logo reference from this workspace, or clear the selection.' });
-        if (reference && !reference.assetData && !reference.assetPath) return json(res, 409, { error: 'This approved logo has no stored image to compare. Upload a logo image version first.' });
+        if (requestedLogoId && !reference) { await discardPrivateUpload(uploaded?.storagePath,'images'); return json(res, 400, { error: 'Choose an approved logo reference from this workspace, or clear the selection.' }); }
+        if (reference && !reference.assetData && !reference.assetPath) { await discardPrivateUpload(uploaded?.storagePath,'images'); return json(res, 409, { error: 'This approved logo has no stored image to compare. Upload a logo image version first.' }); }
         const schema = { type: 'OBJECT', properties: { visibleText: { type: 'ARRAY', items: { type: 'OBJECT', properties: { text: { type: 'STRING' }, location: { type: 'STRING' } }, required: ['text','location'] } }, logoAssessment: { type: 'STRING' }, contrastWarnings: { type: 'ARRAY', items: { type: 'OBJECT', properties: { text: { type: 'STRING' }, reason: { type: 'STRING' }, severity: { type: 'STRING', enum: ['low','medium','high'] } }, required: ['text','reason','severity'] } }, limitations: { type: 'ARRAY', items: { type: 'STRING' } } }, required: ['visibleText','logoAssessment','contrastWarnings','limitations'] };
         const parts = [];
         const prompt = `Review this campaign image as an advisory assistant. Transcribe visible text verbatim with approximate locations. Flag likely low-contrast text, but state this is visual estimation rather than a measured WCAG contrast ratio. Compare logo appearance against the actual approved reference image where provided (${reference ? reference.guidance : 'no approved logo reference provided'}); visual comparison cannot prove byte-for-byte asset identity. Do not invent text. Return structured results and limitations. ${String(body.context || '').slice(0,500)}`;
@@ -890,9 +944,9 @@ export async function handleRequest(req, res, adapter = null) {
           const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(process.env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`, { method:'POST', headers:{'Content-Type':'application/json','x-goog-api-key':process.env.GEMINI_API_KEY}, body:JSON.stringify({ contents:[{parts}], generationConfig:{responseMimeType:'application/json',responseSchema:schema} }), signal:AbortSignal.timeout(30000) });
           const result = await readGeminiJson(response, 'image review'); const raw = result.candidates?.[0]?.content?.parts?.find(item => item.text)?.text || '{}';
           const review = JSON.parse(raw); const id = `image-${Date.now()}`;
-          const item = { id, name: String(body.name || 'Campaign image').slice(0,140), reviewedAt:new Date().toISOString(), reviewedBy:requestStore.getStore()?.actor || actor, mimeType, logoSourceId:reference?.id || null, result:review, method:'gemini-visual-advisory', aiConsent:true };
+          const item = { id, name: String(body.name || 'Campaign image').slice(0,140), reviewedAt:new Date().toISOString(), reviewedBy:requestStore.getStore()?.actor || actor, mimeType, storagePath:uploaded?.storagePath || null, logoSourceId:reference?.id || null, result:review, method:'gemini-visual-advisory', aiConsent:true };
           state.imageReviews ||= []; state.imageReviews.unshift(item); state.audit.push(makeAudit('image_reviewed', `Gemini visually reviewed ${item.name}; findings are advisory and require human verification.`, { imageReviewId:id })); await save(state); return json(res,200,state);
-        } catch (error) { return json(res,error.statusCode || 502,{error:error.message || 'Image review failed.'}); }
+        } catch (error) { await discardPrivateUpload(uploaded?.storagePath,'images'); return json(res,error.statusCode || 502,{error:error.message || 'Image review failed.'}); }
       }
 
       if (req.method === 'POST' && url.pathname === '/api/monitors/create') {
@@ -901,12 +955,19 @@ export async function handleRequest(req, res, adapter = null) {
         const title = String(body.title || '').trim().slice(0, 100);
         const source = state.sources.find(item => item.id === String(body.sourceId || '') && item.status === 'approved');
         if (!title || !source) return json(res, 400, { error: 'Add a title and choose an approved source to monitor.' });
+        const sourceType = String(body.sourceType || 'webpage');
+        if (!['webpage', 'wordpress'].includes(sourceType)) return json(res, 400, { error: 'Choose a supported public content source.' });
+        if (sourceType === 'wordpress') {
+          let wordpressUrl;
+          try { wordpressUrl = new URL(String(body.url || '')); } catch { return json(res, 400, { error: 'Enter a public WordPress REST API page or post URL.' }); }
+          if (!/\/wp-json\/wp\/v2\/(?:pages|posts)\/\d+\/?$/i.test(wordpressUrl.pathname)) return json(res, 400, { error: 'Use a public WordPress REST API URL for one published page or post, such as /wp-json/wp/v2/pages/42.' });
+        }
         // Vercel Hobby runs this scheduled job once per day.
         const scheduleMinutes = effectiveMonitorSchedule(body.scheduleMinutes);
         if (state.monitors.length >= 10) return json(res, 409, { error: 'This prototype supports up to 10 monitored webpages per workspace.' });
         try {
           const page = await fetchPublicPage(String(body.url || ''));
-          const monitor = { id: `monitor-${Date.now()}`, title, url: page.finalUrl, sourceId: source.id, sourceTitle: source.title, scheduleMinutes, nextCheckAt: new Date(Date.parse(page.checkedAt) + scheduleMinutes * 60_000).toISOString(), approvedSnapshot: null, approvedHash: null, pageTitle: page.title, createdAt: page.checkedAt, lastCheckedAt: page.checkedAt, status: 'initial_review', pending: { initial: true, hash: page.hash, text: page.text, initialExcerpt: page.text.slice(0, 3000), detectedAt: page.checkedAt, pageTitle: page.title, diff: textDiff('', page.text) }, checks: [{ at: page.checkedAt, result: 'baseline_pending', pageTitle: page.title }] };
+          const monitor = { id: `monitor-${Date.now()}`, title, sourceType, url: page.sourceUrl || page.finalUrl, fetchUrl: page.sourceUrl ? page.finalUrl : null, sourceId: source.id, sourceTitle: source.title, scheduleMinutes, nextCheckAt: new Date(Date.parse(page.checkedAt) + scheduleMinutes * 60_000).toISOString(), approvedSnapshot: null, approvedHash: null, pageTitle: page.title, createdAt: page.checkedAt, lastCheckedAt: page.checkedAt, status: 'initial_review', pending: { initial: true, hash: page.hash, text: page.text, initialExcerpt: page.text.slice(0, 3000), detectedAt: page.checkedAt, pageTitle: page.title, diff: textDiff('', page.text) }, checks: [{ at: page.checkedAt, result: 'baseline_pending', pageTitle: page.title }] };
           state.monitors.push(monitor);
           state.audit.push(makeAudit('monitor_created', `Captured an initial webpage snapshot for reviewer approval: ${title}, linked to ${source.title}.`, { monitorId: monitor.id, sourceId: source.id }));
           await save(state);
@@ -921,7 +982,7 @@ export async function handleRequest(req, res, adapter = null) {
         if (!monitor) return json(res, 404, { error: 'Webpage monitor not found.' });
         if (monitor.pending) return json(res, 409, { error: monitor.pending.action === 'flag-linked' ? 'Resolve the linked content reviews before checking this page again.' : 'Review the captured page snapshot before checking it again.' });
         try {
-          const page = await fetchPublicPage(monitor.url);
+          const page = await fetchPublicPage(monitor.fetchUrl || monitor.url);
           monitor.lastCheckedAt = page.checkedAt;
           monitor.nextCheckAt = new Date(Date.parse(page.checkedAt) + (monitor.scheduleMinutes || 1440) * 60_000).toISOString();
           monitor.pageTitle = page.title || monitor.pageTitle;
@@ -947,7 +1008,7 @@ export async function handleRequest(req, res, adapter = null) {
         const results = [];
         await Promise.all(due.map(async monitor => {
           try {
-            const page = await fetchPublicPage(monitor.url);
+            const page = await fetchPublicPage(monitor.fetchUrl || monitor.url);
             monitor.lastCheckedAt = page.checkedAt;
             monitor.nextCheckAt = new Date(Date.parse(page.checkedAt) + (monitor.scheduleMinutes || 1440) * 60_000).toISOString();
             monitor.pageTitle = page.title || monitor.pageTitle;

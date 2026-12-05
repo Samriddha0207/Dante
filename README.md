@@ -62,7 +62,7 @@ Open [http://localhost:3000](http://localhost:3000). It serves the vanilla JavaS
 | `NEXT_PUBLIC_APP_URL` | Optional | Canonical app URL for invitation links. Set to `http://localhost:3000` for local testing and the production URL when deployed. |
 | `DANTE_SUBMISSION_LANDING` | Optional | Set to `1` only for the public landing deployment. It renders the sample landing and interactive walkthrough instead of the authenticated workspace. |
 
-Uploads to the app are limited to 3 MB so their base64 JSON requests stay within the standard Vercel Function payload limit. DOCX extraction also caps ZIP expansion at 25 MB and shows at most 250 candidate rules per document. The API route allows up to 60 seconds for document OCR and image review.
+Authenticated Supabase workspaces upload PDF, DOCX, and image files directly to private Storage, up to the bucket limit of 10 MiB, avoiding Vercel request-body limits. Local JSON mode and base64 fallback remain limited to 3 MB. DOCX extraction caps ZIP expansion at 25 MB and shows at most 250 candidate rules per document. The API route allows up to 60 seconds for document OCR and image review.
 
 Generate server secrets with:
 
@@ -78,7 +78,7 @@ Use the 64-character hex output for `DANTE_INTEGRATION_ENCRYPTION_KEY` and the b
 For a new Supabase project:
 
 1. Copy the project URL, publishable key, and secret key from **Project Settings > API Keys** into `.env.local` using the variable names above.
-2. In the Supabase SQL Editor, run `supabase/schema.sql`, then run `supabase/round3_migration.sql`. Run these in order on a new database. The migration converts existing per-user state into admin-owned workspaces, adds roles and invitations, and creates the private `dante-sources` Storage bucket. Do not rerun a migration on a database that has already been migrated.
+2. In the Supabase SQL Editor, run `supabase/schema.sql`, then `supabase/round3_migration.sql`, then `supabase/round4_uploads_migration.sql`. Run all three in order on a new database. On an existing database that already completed the first two, run only the idempotent Round 4 upload migration. It configures private Storage uploads up to 10 MiB and limits logo uploads to workspace admins.
 3. In **Authentication > URL Configuration**, add `http://localhost:3000/**` and `https://dante-blue.vercel.app/**` to the Redirect URLs allowlist. Set the Site URL to the canonical URL for the environment you are testing: localhost for local-only work, or the deployed app URL for production.
 4. Start Dante with `npm run dev` and create or sign in to a Supabase Auth account. If email confirmation is enabled in Supabase, confirm the account before signing in.
 
@@ -95,7 +95,7 @@ After setting `GEMINI_API_KEY` and redeploying, sign in as a workspace admin and
 - **Change impact:** find linked content that may need review after a source update.
 - **Policy intake:** PDF and DOCX extraction with page or paragraph references; optional consent-based OCR for scanned PDF pages. Extracted rules stay pending until an administrator approves them.
 - **Image review:** opt-in text transcription and advisory logo/contrast checks, including comparison to an approved logo reference.
-- **Page monitor:** on-demand checks plus a daily Vercel Hobby scheduled check of server-delivered public page text. Higher-frequency hosted checks require a Vercel plan that supports more frequent cron jobs. A reviewer approves the baseline and resolves every detected change; JavaScript-rendered pages may not be captured.
+- **Page monitor:** on-demand checks plus a daily Vercel Hobby scheduled check of server-delivered public webpage text or published WordPress REST API page/post content. Higher-frequency hosted checks require a Vercel plan that supports more frequent cron jobs. A reviewer approves the baseline and resolves every detected change; JavaScript-rendered pages may not be captured. WordPress access is read-only and limited to public published content.
 - **Shared workspace safety:** optimistic saves detect concurrent edits and return a recoverable conflict instead of overwriting newer shared state. The published judge account gets a separate seeded workspace for each authenticated session.
 - **Team review:** workspace roles, reviewer assignment, and an in-app assigned-first review queue. Dante does not send email or push notifications.
 - **Accuracy evaluation:** a small curated baseline plus reviewer-labeled workspace examples; reports review precision, recall, false alarms, and missed review flags. Metrics are prototype-scale and do not claim production accuracy or automatically retrain the checker.
@@ -121,4 +121,4 @@ Start the production build locally with `npm run start` after `npm run build`.
 
 ## Data handling and limitations
 
-Workspace state is stored in Supabase PostgreSQL; original policy and logo files stay in private Storage. Gemini receives submitted text, documents, or images only when the relevant reviewer/uploader consent is given. Gemini output is advisory and does not approve rules or publish content automatically. Image contrast findings are visual estimates, not WCAG contrast measurements. The public landing walkthrough is sample-only; its state is held in the page and is not the shared Supabase workspace.
+Workspace state is stored in Supabase PostgreSQL; original policy, logo, and image files stay in private Storage. Authenticated uploads go directly to the private bucket (up to 10 MiB) under workspace membership policies. WordPress monitoring reads public published pages/posts through the public REST API and has no CMS write access. Gemini receives submitted text, documents, or images only when the relevant reviewer/uploader consent is given. Gemini output is advisory and does not approve rules or publish content automatically. Image contrast findings are visual estimates, not WCAG contrast measurements. The public landing walkthrough is sample-only; its state is held in the page and is not the shared Supabase workspace.

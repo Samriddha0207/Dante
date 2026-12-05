@@ -84,7 +84,14 @@ create policy "workspace members read private Dante uploads" on storage.objects 
   bucket_id='dante-sources' and public.is_dante_workspace_member(((storage.foldername(name))[1])::uuid)
 );
 create policy "workspace members add private Dante uploads" on storage.objects for insert to authenticated with check (
-  bucket_id='dante-sources' and public.is_dante_workspace_member(((storage.foldername(name))[1])::uuid)
+  bucket_id='dante-sources'
+  and (storage.foldername(name))[2] in ('policies','images','logos')
+  and exists (
+    select 1 from public.workspace_members wm
+    where wm.workspace_id=((storage.foldername(name))[1])::uuid
+      and wm.user_id=(select auth.uid())
+      and ((storage.foldername(name))[2] <> 'logos' or wm.role='admin')
+  )
 );
 
 create or replace function public.accept_dante_workspace_invite(invite_hash text)
